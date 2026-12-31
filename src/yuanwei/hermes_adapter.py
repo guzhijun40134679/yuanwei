@@ -23,6 +23,7 @@ import time
 
 import re
 import sqlite3
+from contextlib import ExitStack
 
 from . import asked as AS
 from . import askcounts as AC
@@ -38,16 +39,17 @@ from . import internal_errors as IE
 from . import owners as OW
 from . import skipreasons as SK
 from . import window as WN
-from .access import Access
+from .access import Access, ToolIdentity
 from .config import Config
 from .idsource import InProcessIdentity
 from .mcp.server import SCHEMAS
-from .memory import Memory
-from .modes import ModeConfig, ModeRunner
+from .memory import Memory, ReadView
+from .modes import ModeConfig, ModeRunner, NoteTrial
+from .errors import HistoryDeleted
 from .reader import purge_all
 from .storeerr import MessageConflict
-from .rules import CONTROL_TOOL_DESCRIPTIONS, RULES, TOOL_DESCRIPTIONS
-from .tools import ALL_TOOLS, ToolSurface
+from .rules import ACT_REMINDER, CONTROL_TOOL_DESCRIPTIONS, RULES, TOOL_DESCRIPTIONS
+from .tools import ALL_TOOLS, Held, ToolSurface, _err
 
 HOST = "hermes"
 CONTROL_TOOLS = ("window_off", "window_on", "window_state", "window_delete")      # 控制工具（只管开关，不读历史）
@@ -302,6 +304,7 @@ class HermesAdapter:
         self.mem = self.acc = self.ids = self.runner = None
         self.win = None                       # WindowService（接头用的库里的窗口状态，不按工作区分区）
         self._win_ref = None                  # 当前会话对应的窗口（最近一次映射的结果；状态里给人看）
+        self._trial = None                    # 「只算不交」（modes.NoteTrial），开了才建
         self._cur_ref = {}                    # 会话 → 当前这条输入的 InputRef
         self._notices = []                    # 状态提交成功以后要提示用户的话（关上、打开、恢复一个关着的窗口）
         self._display = []                    # 要直接显示给用户的固定文字（删除的提示和回执）：transform_llm_output 钩子有就接在助手回复后面
@@ -330,8 +333,9 @@ class HermesAdapter:
                 m.warm_engine()                                                                  # 暖机：自带引擎没开就拉起（不等）；只在插件启动时做一次
             except Exception:                                                                    # noqa: BLE001
                 pass
-        self._mems[key] = m
-        return m
+        view = ReadView(m, self.cfg.get("mode", "tools_only"))                                   # 找法版本、额度下限、末尾提醒跟着这个接头的模式走；m 本身不改（别的接头可能也在用它）
+        self._mems[key] = view
+        return view
 
     def _ws_exists(self, key):
         """别的工作区只读已经存在的（不为了「读」去建一个空的）。"""
@@ -798,6 +802,7 @@ class HermesAdapter:
             if token is None or ent is None or not ent["admitted"] or token in self._prefetched:
                 return ""
             self._prefetched.add(token)
+        self._start_trial(sid, token, query)
         extras, primary = [], None
         if self.cfg.get("mode", "tools_only") in ("note", "directory"):
             keys = HW.readable(self.scope, self.ws["key"], HW.known(self._home or ""))           # 便条、目录和读取工具照同一条读取范围读
@@ -812,6 +817,20 @@ class HermesAdapter:
         text = out.get("inject") or ""
         notes = self._take_notices()
         return "\n".join(([text] if text else []) + notes) if notes else text
+
+    def _start_trial(self, sid, token, query):
+        """只给工具模式且设置里开了 note_trial：后台照便条模式算一张便条、只记耗时和条数。不等它，不改交给助手的任何东西。"""
+        if self.cfg.get("mode", "tools_only") != "tools_only" or self.cfg.get("note_trial") is not True or not self._home or not os.path.isdir(str(self._home)):
+            return
+        try:
+            if self._trial is None:
+                self._trial = NoteTrial(self._home, self._runner_profile(H.profile(HOST)))
+            key = self.ws["key"]
+            keys = [key] + [k for k in HW.readable(self.scope, key, HW.known(self._home)) if k != key and self._ws_exists(k)]
+            scope = [(k, self._label(k)) for k in keys]
+            self._trial.start(ReadView(self.mem.memory, "note"), self.acc, self.win, ToolIdentity(HOST, sid, "", token), query if isinstance(query, str) else "", scope)
+        except Exception:                                                                    # noqa: BLE001  任何错都不影响这一轮
+            pass
 
     def queue_prefetch(self, query, *, session_id=""):
         return None                                                                          # 不做后台预取：自动取材的 3 秒时限只在回答前这一次
@@ -889,21 +908,31 @@ class HermesAdapter:
             return self._j("refused", "%s。%s" % (self._window_refusal_text("window_closed" if c.reason == "window_closed" else "control_changed", ident)[0], "这个窗口的开关刚刚变了，没有读取。"), "window_changed")
         from .cross_recall import DELIVERY_TICKETS
         delivery_tickets = []
+        seen = self._deletion_versions(keys) if tool_name in READ_TOOLS else {}
         binding = DELIVERY_TICKETS.set(delivery_tickets)
         try:
             out = self._dispatch(tool_name, args, keys)
         finally:
             DELIVERY_TICKETS.reset(binding)
         chk = self.win.verify_before_return(p.secret)
-        if chk.deliver:
+        if chk.deliver and not self.acc.changed(seen):                                           # 删除版本最后看：这之后不再做别的查询
             return out
+        why = "history_deleted" if chk.deliver else chk.reason
         for access, ticket in delivery_tickets:
-            access.event(ticket, "blocked_at_return", {"reason": chk.reason})
-            access.event(ticket, "injection_failed", {"reason": chk.reason})
+            access.event(ticket, "blocked_at_return", {"reason": why})
+            access.event(ticket, "injection_failed", {"reason": why})
         if not delivery_tickets:
-            self.acc.block_after_read(ident, chk.reason)                                         # 已查询、结果挡住：照实记，不说成从没读过
+            self.acc.block_after_read(ident, why)                                                # 已查询、结果挡住：照实记，不说成从没读过
+        if chk.deliver:
+            return self._j("error", "历史已删除，请重新查询。", "history_deleted")
         text, reason = self._window_refusal_text("window_closed" if chk.reason == "window_closed" else "control_changed", ident)
         return self._j("refused", text, reason)
+
+    def _deletion_versions(self, keys):
+        """读取范围里各工作区此刻的删除版本（同一个库）。"""
+        marks = ",".join("?" * len(keys))
+        rows = dict((r[0], r[1]) for r in self.mem.store.conn.execute("SELECT ns, del_ver FROM workspaces WHERE ns IN (%s)" % marks, list(keys)).fetchall())
+        return {k: rows.get(k, 0) for k in keys}
 
     def _window_refusal_text(self, reason, ident):
         cur = self.acc.current_turn(ident.host, ident.session_id, ident.branch or "")
@@ -1027,39 +1056,122 @@ class HermesAdapter:
             args = dict(args, cursor=m.group(2))
         else:
             idxs = list(range(len(order)))
-        cur = self._surfaces[self.ws["key"]]
-        first = cur.call(tool, dict(args)) if order[0] == self.ws["key"] else None
-        if first is not None and first.status in ("refused",):
-            return self._j(first.status, first.text, first.reason)                           # 当前这一轮不许读：别的工作区一样不读
-        parts, read, errors, empty, scanned = [], [], [], [], []
+        surfaces = []                                                                            # 当前工作区排在最前面
         for i, key in zip(idxs, order):
             sf = self._surfaces.get(key) or self._surface_for(key)
-            if sf is None:
-                continue
-            res = first if (first is not None and key == self.ws["key"]) else sf.call(tool, dict(args))
-            if res.status == "refused":
+            if sf is not None:
+                surfaces.append((i, key, sf))
+        from .cross_recall import DELIVERY_TICKETS
+        delivered = DELIVERY_TICKETS.get()
+        unsent = DELIVERY_TICKETS.set(None)                                                      # 取材阶段开的读取还不算交付，定了以后才记进这张单子
+        try:
+            with ExitStack() as locks:
+                for _key, sf in sorted(((key, sf) for _i, key, sf in surfaces), key=lambda pair: pair[0]):
+                    locks.enter_context(sf._lock)
+                return self._merge(tool, args, surfaces, delivered)
+        finally:
+            DELIVERY_TICKETS.reset(unsent)
+
+    def _merge(self, tool, args, surfaces, delivered):
+        """先只取材、排版，合起来裁到宿主单次上限以内，最后只给真正放进去的工作区登记交付。调用方持各工作区的锁。"""
+        identity = self._surfaces[self.ws["key"]].bind()
+        tail = "\n" + ACT_REMINDER if self.mem.cfg.act_reminder and tool in READ_TOOLS else ""
+
+        def section(label, i, text):
+            body = text[:-len(tail)] if tail and text.endswith(tail) else text
+            return "〔工作区：%s〕\n%s" % (label, self.CURSOR.sub(lambda mm: "%sW%d~%s" % (mm.group(1), i, mm.group(2)), body))
+
+        parts, errors, empty, scanned = [], [], [], []
+        for i, key, sf in surfaces:
+            held = Held()
+            res = sf.prepare(tool, dict(args), identity, held)
+            if res.status == "refused":                                                          # 当前这一轮不许读（排在最前面）：别的工作区一样不读
                 return self._j(res.status, res.text, res.reason)
             if res.status != "ok":
                 errors.append(res)
                 continue
-            scanned.append(self._label(key))
+            label = self._label(key)
+            scanned.append(label)
             if tool == "recall" and res.meta.get("selected_total") == 0:
-                empty.append(self._label(key))
+                empty.append((label, sf, held))
                 continue
-            text = self.CURSOR.sub(lambda mm, i=i: "%sW%d~%s" % (mm.group(1), i, mm.group(2)), res.text)
-            parts.append("〔工作区：%s〕\n%s" % (self._label(key), text))
-            read.append(self._label(key))
+            parts.append({"i": i, "label": label, "sf": sf, "held": held, "text": section(label, i, res.text)})
         if not parts:
             if empty and not errors:
-                return self._j("ok", "（没有找到相关记录）")
+                text = "（没有找到相关记录）" + tail
+                return self._deliver([(sf, held, text) for _label, sf, held in empty], text, delivered)
             e = errors[0] if errors else None
             return self._j(e.status if e else "error", e.text if e else "没有读到。", e.reason if e else None)
-        text = "〔读取范围：%s〕\n" % "、".join(scanned) + "\n".join(parts)
-        ok, _d = H.fits(H.profile(HOST).paths["mcp_return"], text)
-        if not ok:
-            while len(parts) > 1 and not H.fits(H.profile(HOST).paths["mcp_return"], "〔读取范围：%s〕\n" % "、".join(read[:len(parts)]) + "\n".join(parts) + "\n（还有 %d 个工作区的结果没放进来，请单独再查）" % (len(read) - len(parts)))[0]:
-                parts.pop()
-            text = "〔读取范围：%s〕\n" % "、".join(read[:len(parts)]) + "\n".join(parts) + ("\n（还有 %d 个工作区的结果没放进来，请单独再查）" % (len(read) - len(parts)) if len(parts) < len(read) else "")
+        read = [p["label"] for p in parts]
+
+        def compose(sections):
+            left = len(read) - len(sections)
+            if not left:
+                return "〔读取范围：%s〕\n" % "、".join(scanned) + "\n".join(sections) + tail
+            return "〔读取范围：%s〕\n" % "、".join(read[:len(sections)]) + "\n".join(sections) + "\n（还有 %d 个工作区的结果没放进来，请单独再查）" % left + tail
+
+        path = H.profile(HOST).paths["mcp_return"]
+        keep = len(parts)
+        while keep > 1 and not H.fits(path, compose([p["text"] for p in parts[:keep]]))[0]:
+            keep -= 1                                                                            # 放不下：从后面的工作区开始整个拿掉
+        if not H.fits(path, compose([p["text"] for p in parts[:keep]]))[0]:                      # 只剩一个还放不下：照最后交出的样子把这一页缩小重取
+            one = parts[0]
+            held = Held(lambda text: compose([section(one["label"], one["i"], text)]))
+            res = one["sf"].prepare(tool, dict(args), identity, held)
+            if res.status != "ok":
+                return self._j(res.status, res.text, res.reason)
+            one["held"], one["text"] = held, section(one["label"], one["i"], res.text)
+        kept = parts[:keep]
+        included = [(p["sf"], p["held"], p["text"]) for p in kept]
+        if keep == len(parts):                                                                   # 「读取范围」里写到了的空结果工作区
+            included += [(sf, held, "〔工作区：%s〕" % label) for label, sf, held in empty]
+        return self._deliver(included, compose([p["text"] for p in kept]), delivered)
+
+    def _deliver(self, included, text, delivered=None):
+        """included＝[(工具面, Held, 它实际交出的那一段)]。登记前、返回前各核一次每个来源的权限和删除版本；变了整次不交。"""
+        from .cross_recall import _failed
+        versions = {sf.acc.ns: held.ticket.del_ver for sf, held, _part in included}
+        gone = _err("history_deleted", "历史已删除，请重新查询。")
+
+        def blocked():
+            for sf, held, _part in included:
+                denied = sf.acc.check_permission(held.ticket.ident)
+                if denied:
+                    return sf._refused(denied)
+            return gone if self.acc.changed(versions) else None
+
+        done, bad = [], blocked()
+        if bad is None:
+            for sf, held, part in included:
+                try:
+                    res = sf.commit(held, part)
+                except Exception as e:                                                           # noqa: BLE001
+                    res = sf._map_error(held.ticket, e)
+                if res.status != "ok":
+                    bad = res
+                    break
+                done.append((sf.acc, held.ticket))
+        if bad is None:
+            bad = blocked()
+        if bad is None:
+            try:
+                for _sf, held, _part in included:
+                    for mark in held.marks:
+                        mark()
+            except HistoryDeleted:
+                bad = gone
+        if bad is None and not H.fits(H.profile(HOST).paths["mcp_return"], text)[0]:
+            bad = _err("return_too_large", "返回内容装不进这家宿主这条路径的单次上限，没有交付（本插件的错误，不是空结果）。")
+        if bad is None and self.acc.changed(versions):                                           # 交出前最后一步
+            bad = gone
+        if bad is not None:
+            _failed(done, bad.reason)
+            return self._j(bad.status, bad.text, bad.reason)
+        if delivered is not None:
+            for access, ticket in done:
+                delivered.append((access, ticket))
+                if getattr(access, "mirror_owner", False):
+                    delivered.append((access.owner, ticket))
         return self._j("ok", text)
 
     # ---------------------------------------------------------------- 写入（只写当前那个工作区）

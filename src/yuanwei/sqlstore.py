@@ -14,6 +14,7 @@ v9 加 turn_messages：可信接头给出的「某一轮绑定了哪些消息」
 import array
 import contextlib
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -860,8 +861,11 @@ class Store:
         return dict(r) if r else None
 
     # ---------------------------------------------------------------- 游标
-    def put_cursor(self, cursor_id, ns, kind, created_at, data):
+    def put_cursor(self, cursor_id, ns, kind, created_at, data, del_ver):
+        """del_ver＝取这些材料时这个工作区的删除版本：在写事务里核一次，之后删过东西就不写（材料里可能正是刚删掉的话）。"""
         with self.tx() as c:
+            if self.del_ver(ns) != del_ver:
+                raise HistoryDeleted("历史已删除，请重新查询")
             c.execute("INSERT INTO cursors VALUES (?,?,?,?,?)", (cursor_id, ns, kind, created_at, _dumps(data)))
 
     def get_cursor(self, cursor_id):
@@ -874,7 +878,12 @@ class Store:
         return dict(r, data=d)
 
     def update_cursor(self, cursor_id, data):
+        """已经被删除作废的游标不许改回来。"""
         with self.tx() as c:
+            r = c.execute("SELECT data FROM cursors WHERE cursor_id=?", (cursor_id,)).fetchone()
+            old = json.loads(r["data"]) if r is not None else None
+            if isinstance(old, dict) and old.get("void") == "history_deleted":
+                raise HistoryDeleted("历史已删除，请重新查询")
             c.execute("UPDATE cursors SET data=? WHERE cursor_id=?", (_dumps(data), cursor_id))
 
     # ---------------------------------------------------------------- 向量缓存
@@ -915,6 +924,40 @@ class Store:
                 a.frombytes(bytes(r["vec"]))
                 out[r["text_sha"]] = a.tolist()
         return out
+
+    # 下面几个只给读取侧用：少读、不转成 Python 列表。get_vectors 的返回形状不变，别处照用。
+    def vector_keys(self, fp, text_shas):
+        """text_shas 里哪些现在有向量（只查键，不读向量）。"""
+        want = set(text_shas)
+        if len(want) > 2000:                                         # 要查的多：整个编码身份的键扫一遍（走主键索引，不碰向量）比分批 IN 快
+            return {r[0] for r in self.conn.execute("SELECT text_sha FROM vectors WHERE fp=?", (fp,)) if r[0] in want}
+        out, shas = set(), list(want)
+        for i in range(0, len(shas), 500):
+            chunk = shas[i:i + 500]
+            q = "SELECT text_sha FROM vectors WHERE fp=? AND text_sha IN (%s)" % ",".join("?" * len(chunk))
+            out.update(r[0] for r in self.conn.execute(q, [fp] + chunk))
+        return out
+
+    def vector_blobs(self, fp, text_shas):
+        """分批给出 [(text_sha, rowid, 原始字节), …]。"""
+        shas = list(text_shas)
+        for i in range(0, len(shas), 500):
+            chunk = shas[i:i + 500]
+            q = "SELECT text_sha, rowid, vec FROM vectors WHERE fp=? AND text_sha IN (%s)" % ",".join("?" * len(chunk))
+            yield [(r[0], r[1], r[2]) for r in self.conn.execute(q, [fp] + chunk)]
+
+    def vector_rowids(self, fp):
+        return {r[0]: r[1] for r in self.conn.execute("SELECT text_sha, rowid FROM vectors WHERE fp=?", (fp,))}
+
+    def read_epoch(self):
+        """读取缓存认的「世代」：全库删除版本之和、库编号、库文件本身（换了文件就不是同一个库）。任何一个变了，进程里的读取缓存整个丢掉。"""
+        r = self.conn.execute("SELECT (SELECT COALESCE(SUM(del_ver), 0) FROM workspaces), (SELECT v FROM store_meta WHERE k='db_id')").fetchone()
+        try:
+            st = os.stat(self.path)
+            ino = (st.st_dev, st.st_ino)
+        except OSError:
+            ino = None
+        return (r[0], r[1], ino)
 
     def meta_get(self, k, default=None):
         r = self.conn.execute("SELECT v FROM store_meta WHERE k=?", (k,)).fetchone()

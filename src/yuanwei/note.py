@@ -1,9 +1,11 @@
 """便条（自动档）：用户每说一句，先过免查门，其余照常检索，最相关那条过了相关度门才交一张便条；交什么由本文件算，接头在第二段调 Memory.note。
 
 流程：analyze（检索、打分、装料，和门槛无关）→ finalize（按门槛判、算提示行、算字符数，放不下就拿掉最后装入的一条再算）。分两步是为了离线测量时同一份检索能套很多档门槛。
+两套分数只有对应的门开着才算（大库上省时间）：没算就是 None，不填假数；finalize 收到开着的门而分数没算过时当场补算。
 装料沿用参照档的次序（命中 → 主线优先 → 邻消息 → 同回池），只换两样：额度是「估算词元和字符数两样都要满足」，整条放不下可以「停」或「跳过接着装」。
 相关度门用关键词覆盖率 c(m) 和向量相似度 v(m)；「关」是关掉这一项判据，不是关掉这一路检索（见 gate_open）。提示行的数、编号、续读游标用同一个集合 U。
 """
+import datetime as dt
 import math
 import uuid
 from collections import Counter
@@ -12,6 +14,7 @@ from . import encoding as EN
 from . import pack as PK
 from . import rank as RK
 from . import relevance as RL
+from . import when as WH
 from .errors import ConfigError
 from .redact import redact_query
 from .util import est_tokens_line
@@ -31,7 +34,7 @@ def _anchor_df(snap):
     if got is None:
         df = Counter()
         for a in snap.anchors:
-            df.update(set(RK.tokenize(a.text)))
+            df.update(RK.doc_terms(a.text, snap.cache)[0].keys())
         got = (len(snap.anchors), df)
         snap._note_df = got
     return got
@@ -187,6 +190,12 @@ class NoteFitter:
         return {"状态": "ok", "停在": stop_at, "候选数": len(seq), "选中": chosen, "材料": None, "tokens": meter.totals(chosen)[0] if chosen else 0}
 
 
+def vector_scores(idx, query, hits):
+    """(v, v_all)：v＝{消息: 在向量前 topn 里才给最大余弦，否则 None}；v_all＝{消息: 最大余弦}。"""
+    sims = idx.vector_sims(query)
+    return ({m: (sims[m][0] if m in sims and sims[m][1] else None) for m in hits}, {m: sims[m][0] for m in hits if m in sims})
+
+
 # ================================================================ 检索、打分、装料（和门槛无关）
 def analyze(reader, query, cfg, cut=None):
     query = redact_query(query)                                       # 查询路径：进向量请求、游标、任何持久记录之前先过密钥过滤
@@ -196,14 +205,14 @@ def analyze(reader, query, cfg, cut=None):
     table, hits = idx.candidates(query)
     reader._note_retrieval(idx, qreason)
     out = {"cut": snap.cut, "snapshot": snap, "hits": hits, "table": table, "hybrid": idx.hybrid, "query": query, "mp": reader.mp,
-           "c": {}, "v": {}, "chosen": [], "oversize": {"mode": cfg.note_oversize, "stop_at": None, "skipped": [], "conflicts": []}, "pack": None}
+           "c": None, "v": None, "index": idx, "chosen": [], "oversize": {"mode": cfg.note_oversize, "stop_at": None, "skipped": [], "conflicts": []}, "pack": None}
     if not hits:
         return out
-    out["c"] = coverage_scores(snap, query, hits)
-    if idx.hybrid:
-        sims = idx.vector_sims(query)
-        out["v"] = {m: (sims[m][0] if m in sims and sims[m][1] else None) for m in hits}
-        out["v_all"] = {m: sims[m][0] for m in hits if m in sims}
+    kw_on, vec_on = gate_open(idx.hybrid, cfg.note_tau_kw, cfg.note_tau_vec)          # 门关着的那套分数不算
+    if kw_on:
+        out["c"] = coverage_scores(snap, query, hits)
+    if vec_on:
+        out["v"], out["v_all"] = vector_scores(idx, query, hits)
     tmap, m2o = snap.maps()
     sidx = PK.SessionIndex(snap.rows)
     tok, chars = cfg.note_tokens, cfg.note_chars
@@ -220,11 +229,23 @@ def analyze(reader, query, cfg, cut=None):
 
 # ================================================================ 日期比较
 def _when(row):
-    """（日期, 时分秒 或 None）；缺日期返回 None。"""
+    """（日期, 时分秒 或 None），按这台电脑的时区（和材料里显示的日期同一个算法）；缺日期返回 None。"""
     t = row.get("msg_time")
     if not isinstance(t, str) or len(t) < 10:
         return None
+    t = WH.local_stamp(t)
     return t[:10], (t[10:].strip("T ") or None) if len(t) > 10 else None
+
+
+def _moved_clock(a, b):
+    """两条都带时区、而且时差不一样（时钟拨回去的那一小时）：钟面上的先后不等于实际先后，按实际时刻比。别的情形返回 None。"""
+    try:
+        x, y = (dt.datetime.fromisoformat(WH.local_stamp(r["msg_time"])) for r in (a, b))
+    except (ValueError, TypeError):
+        return None
+    if x.tzinfo is None or y.tzinfo is None or x.utcoffset() == y.utcoffset():
+        return None
+    return x > y
 
 
 def later_than(row, ref):
@@ -236,19 +257,21 @@ def later_than(row, ref):
     if a[0] != b[0]:
         return a[0] > b[0]
     if a[1] is not None and b[1] is not None:
-        return a[1] > b[1]
+        real = _moved_clock(row, ref)
+        return a[1] > b[1] if real is None else real
     return False
 
 
 def latest_displayed(rows):
-    """已展示消息里最晚的一条；有任何一条缺日期，「最晚」没法确定，返回 None。"""
-    best = None
+    """已展示消息里最晚的一条；有任何一条缺日期，「最晚」没法确定，返回 None。同一天里只有日期、没有时分的排在有时分的前面。"""
+    best, top = None, None
     for r in rows:
         w = _when(r)
         if w is None:
             return None
-        if best is None or w > _when(best):
-            best = r
+        w = (w[0], w[1] or "")
+        if best is None or w > top:
+            best, top = r, w
     return best
 
 
@@ -299,16 +322,20 @@ def finalize(an, cfg, tau_kw=None, tau_vec=None, persist=None, max_listed=10):
     if not hits:
         return dict(res, status="no_candidates", note="", delivered=[], unshown=[], unshown_count=0, listed=[], later=None, cursor=None, hint=None, chars=0, est_tokens=0, trimmed=0,
                     passes={"kw": 0, "vec": 0, "both": 0, "any": 0})
-    c, v = an["c"], an["v"]
+    if kw_on and an["c"] is None:                                                     # analyze 时这道门关着、现在开着（离线套多档门槛）：补算
+        an["c"] = coverage_scores(an["snapshot"], an["query"], hits)
+    if vec_on and an["v"] is None:
+        an["v"], an["v_all"] = vector_scores(an["index"], an["query"], hits)
+    c, v = an["c"] or {}, an["v"] or {}
     passes, by_which = {}, {"kw": 0, "vec": 0, "both": 0}
     for m in hits:
         kp = kw_on and c[m] + EPS >= tau_kw
         vp = vec_on and v.get(m) is not None and v[m] + EPS >= tau_vec
-        passes[m] = candidate_passes(c[m], v.get(m), kw_on, vec_on, tau_kw, tau_vec)
+        passes[m] = candidate_passes(c.get(m), v.get(m), kw_on, vec_on, tau_kw, tau_vec)
         if passes[m] and (kw_on or vec_on):
             by_which["both" if kp and vp else "kw" if kp else "vec"] += 1
     res["passes"] = dict(by_which, any=sum(1 for m in hits if passes[m]))
-    res["gates"]["max_c"] = max(c.values())
+    res["gates"]["max_c"] = max(c.values(), default=None)                             # 没算就是 None
     res["gates"]["max_v"] = max((x for x in v.values() if x is not None), default=None)
     if not any(passes.values()):
         return dict(res, status="below_threshold", note="", delivered=[], unshown=[], unshown_count=0, listed=[], later=None, cursor=None, hint=None, chars=0, est_tokens=0, trimmed=0)
@@ -351,6 +378,6 @@ def make_persist(reader, an):
         rows = an.get("rows_by_id", snap.by_id)
         chunks = [_chunk(rows[m]) for m in ordered]
         cid = uuid.uuid4().hex[:16]
-        reader.store.put_cursor(cid, reader.ns, "get_messages", reader.clock() if reader.clock else None, {"cut": snap.cut, "chunks": chunks, "origin": "note", "relevance_checked": True, "exclude": sorted(snap.excluded), "ruler": reader.cfg.ruler_version})
+        reader.store.put_cursor(cid, reader.ns, "get_messages", reader.clock() if reader.clock else None, {"cut": snap.cut, "chunks": chunks, "origin": "note", "relevance_checked": True, "exclude": sorted(snap.excluded), "ruler": reader.cfg.ruler_version}, snap.del_ver)
         return "%s:0:0" % cid
     return persist

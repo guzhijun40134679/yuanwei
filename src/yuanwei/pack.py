@@ -262,7 +262,9 @@ class ReSearcher:
     混合模式再加向量分（它的锚点里最高的余弦，这一回的全部消息都排），两路按 RRF（k＝60）合并，同分 seq 大的在前；关键词模式只有第一路。
     没有锚点的消息排在最后，保持传进来的次序。混合模式缺向量就报错，不退回关键词。"""
 
-    def __init__(self, anchors, doc_vec=None, query_vec=None, partial=False):
+    def __init__(self, anchors, doc_vec=None, query_vec=None, partial=False, tokens=None, stop=False):
+        self.tokens = tokens                         # 切词缓存（loadcache.Bucket）
+        self.stop = stop                             # BM25 去英文常用词（找法 2）
         self.partial = partial                       # 混合模式缺向量时：跳过没有向量的锚点、算不出的查询向量，不报错（只在 vector_fallback＝partial 时为真）
         self.by_msg = {}
         for a in anchors:
@@ -281,7 +283,7 @@ class ReSearcher:
         seq = {a.msg_id: a.seq for a in anchors}
         by_order = {a.num: a.msg_id for a in anchors}
         kw = {}
-        for order, s in RK.bm25_rank(anchors, query):
+        for order, s in RK.bm25_rank(anchors, query, cache=self.tokens, stop=self.stop):
             m = by_order[order]
             if m not in kw or s > kw[m]:
                 kw[m] = s

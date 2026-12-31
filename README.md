@@ -6,7 +6,7 @@ English | [简体中文](https://github.com/guzhijun40134679/yuanwei/blob/main/R
 
 Website: https://yuanwei.dev
 
-> Preview release · research prototype; some features are still being developed and tested. On 2026-11-11 it was installed on Hermes v0.22.0 (+10397) and every item on that checklist passed; what the checklist did not cover is listed under the limits below. 0.1.0a10 was also regression-tested on an isolated Hermes v0.23.2 with a fake model and no network (about 180 scenarios through the gateway the desktop app uses and through Hermes's WeChat adapter, with no regressions against 0.1.0a9), and used for a day on the author's Mac in the desktop app (and for two messages on WeChat the next day) without losing a turn. Telegram, Discord, Slack and other chat platforms have not been tried on a real install.
+> Preview release · research prototype; some features are still being developed and tested. On 2026-11-11 it was installed on Hermes v0.22.0 (+10397) and every item on that checklist passed; what the checklist did not cover is listed under the limits below. 0.1.0a10 was also regression-tested on an isolated Hermes v0.23.2 with a fake model and no network (about 180 scenarios through the gateway the desktop app uses and through Hermes's WeChat adapter, with no regressions against 0.1.0a9), and used for a day on the author's Mac in the desktop app (and for two messages on WeChat the next day) without losing a turn. Telegram, Discord, Slack and other chat platforms have not been tried on a real install. 0.1.0a11 went through the same isolated regression with no regressions against 0.1.0a10, plus 6 scenarios for the note and its trial mode; it had not been through a day of daily use when it was released.
 
 > **Language:** the setup wizard, the command-line messages and the detailed guides in `docs/` are currently in Chinese only.
 
@@ -31,7 +31,7 @@ Many memory products summarize conversations, or extract a handful of facts, and
 
 - **When a summary is wrong, everything built on it is wrong too**, and you can't tell which message it came from. Original words carry their dates, so you can check them yourself.
 - **Public research points the same way.** The LongMemEval paper compared the two: giving the model summaries or extracted facts instead of the original messages lowers accuracy, except on questions that aggregate across sessions; using extracted facts only to help retrieval, while still handing over the original messages, improved both recall and accuracy.
-- **Retrieval over original words is far from exhausted.** In our own tests, original-message retrieval plus light filing tied with Mem0. But a question usually needs only two or three original messages, while we hand the model several hundred. Finding them more completely and handing them over more precisely is what comes next.
+- **Retrieval over original words is far from exhausted.** In our own test in November, original-message retrieval plus light filing tied with Mem0. But a question usually needs only two or three original messages, while we hand the model several hundred. Finding them more completely and handing them over more precisely is what comes next.
 
 ## Supported assistants
 
@@ -84,9 +84,36 @@ A recall shares each query vector across workspaces with the same full vector id
 - **Projects, including the Hermes desktop app.** Yuanwei files a conversation under the Hermes project whose folder it is in; conversations outside any project go to "life". The Hermes desktop app does not hand the project folder to memory plugins (Hermes issue #144869), so Yuanwei asks Hermes for "this turn's folder" through an internal Hermes function. This is not part of Hermes's plugin interface: if Hermes renames both sources, desktop conversations fall back to "life". Once Hermes fixes #144869, Yuanwei uses the folder Hermes passes directly. This covers only the local desktop app and terminal UI; chat platforms such as Telegram are not asked and still go to "life". This was verified for ordinary desktop main conversations; side and auxiliary sessions (such as `/btw`, and the sessions used for organizing) are not covered, and Yuanwei does not promise they all land in "life" (Hermes marks `/btw` branches `skip_memory=True`, so Yuanwei does not record them, which is Hermes's own design).
 - **Organizing can be turned off.** Organizing needs a key and costs money; `yuanwei organize off --yes` turns it off (`on` turns it back on, `status` shows it; without `--yes` it only prints the plan; restart Hermes afterward). While off, messages are still stored and searched, nothing is sent to any model, no key is needed, and results carry no "unfiled" notice; conversations stored while off are organized in order when you turn it on again.
 - **One organizing key for all bots.** All your bots share it, so you change it once (`yuanwei key set`). If one bot needs a different key, set it for that bot alone (`yuanwei key set --this-bot-only --hermes-home <its directory>`). To keep the shared key somewhere else, set `YUANWEI_KEY_DIR`: absolute paths only; the directory is made readable only by you, so use one meant just for keys; your terminal and the Hermes service must use the same setting. `yuanwei key status` only reports where the key comes from; it never shows the key itself.
+- **A note before each answer is off by default.** `yuanwei note on --yes` lets Yuanwei hand the assistant a short note of related original messages before it answers; `note off --yes` turns it off and `note status` shows the state. `yuanwei note trial on --yes` computes that note in the background without handing it to the assistant, and records only timings and counts, so you can see how it behaves before turning it on. How much the note improves answers has not been measured with this release. Without `--yes` these commands only print the plan; restart Hermes afterwards. Reinstalling keeps both switches.
 - **Hermes's own memory stays on.** Yuanwei takes only Hermes's single "external memory plugin" slot. The "no memory" switch above applies to Yuanwei only, not to Hermes's built-in notes.
 
 ## How it tested
+
+### On a public benchmark, against Mem0 (December 2026)
+
+[DolphinBench](https://github.com/mem0ai/dolphinbench) is a public benchmark from the Mem0 team: the assistant gets a few thousand past conversations with a fictional person, then 200 tasks, and is graded on whether it actually gets them done. It covers three people, 200 tasks each; this is the full set for one of them. We used the same assistant (Hermes) and the same answering model, with one memory system connected at a time, and ran everything twice. Tasks done correctly:
+
+| System | First run (200 tasks) | Second run (200 tasks) |
+|---|---|---|
+| Yuanwei, note plus an outside judging model | 111 | 109 |
+| Mem0 (`mem0ai` 2.2.1 run locally, default settings, 10 memories handed over before each task) | 79 | 79 |
+
+Over the two runs that is a net 62 more tasks done, or 15.5 percentage points. The method was tuned on another persona and frozen before it was run on this one.
+
+**0.1.0a11 has the note, but its own score has not been measured yet.**
+
+- This test also used an outside judging model to help pick which original messages go into the note. The note in 0.1.0a11 does not have that step and is off by default; how many tasks it gets done without the judge has not been measured.
+- Organizing (sorting messages into topics) was off in this test. It is on by default in the release, and the note plus the judge has not been tested with it on.
+- With the note off, when the assistant had to look things up by itself, Yuanwei lost on another persona of the same benchmark: 105 to 110 tasks over two runs, against 124 and 130 for Mem0, about 10 percentage points fewer. The note came out of studying those mistakes.
+
+Limits:
+
+- The three people are fictional. We have run two of them, this table is the second, and the third has not been run. Material in English, one answering model. Another person or other material may come out differently.
+- We ran it ourselves; it is not an official ranking. In the official table, Mem0 on top of Hermes's own memory got 136 tasks right on this persona. We kept only one memory at a time and used a different answering model, so both systems score lower here, and the numbers cannot be compared.
+- With Mem0 handing over 90 memories instead of 10, one run got 84 tasks right.
+- The method in this test is slow (usually more than ten seconds), and its judging model is another company's service that receives the old messages it picks from. 0.1.0a11 does not have this step.
+
+### Earlier: our own long story in Chinese (November 2026)
 
 We wrote a long story in Chinese, spread over 150 conversations, and two batches of questions, 55 each. Three memory systems each organized it, then the same answering model (DeepSeek) answered every question with the same material budget (16,000 tokens). Fully correct answers (2026-11-02):
 
@@ -106,7 +133,7 @@ Limits:
 - The grader knew which systems were being compared. When a different grader regraded the answers, Mem0 scored 4 more than Yuanwei on the conversation-150 batch.
 - With the way the preview writes memory now, a re-answer of the same questions on November 10, graded separately, scored 53 and 46. Those numbers are not directly comparable with the table above.
 
-Results on public benchmarks, run-to-run variation, cost and speed will follow.
+LongMemEval, LoCoMo, public tests in Chinese, and the cost and speed of organizing will follow.
 
 ## Documentation
 

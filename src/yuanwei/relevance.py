@@ -12,6 +12,14 @@ MODEL_FIELDS = ("model_file_sha256", "dimension", "normalization", "prefix", "te
 CALIBRATIONS = {'4023a4a74be5db96331d5cb09e9f5f10a20c28f06ee1b4c2460eafe577cb375e': {'threshold': 0.4319852256245753, 'vector_fps': ['50c6c118cbac3b20b7f90ff79e0403296bd57440efb8fe5067459f97093681be', 'b5251f11275ed2dd048531457b47e59237e0b3aa5e9729cbe140fbfadc7b29a7'], 'runtime_basis': {'50c6c118cbac3b20b7f90ff79e0403296bd57440efb8fe5067459f97093681be': 'measured', 'b5251f11275ed2dd048531457b47e59237e0b3aa5e9729cbe140fbfadc7b29a7': 'same_file_authorized_unmeasured'}, 'evidence': '345afe6441ca73774834b89e3ebf5258c2b7b7f80362caf08f58b618d158e14a', 'run_id': 'floor31-9c0d7fc111a84fb893477476b10b0b64'}}
 UNCALIBRATED_MESSAGE = "语义阈值未标定：这个向量模型没标定，换了说法的内容暂时找不到；当前只保留关键词命中。"
 RECOMMENDATION = "可以换回已标定的推荐向量模型及运行程序。"
+# 上面的门槛是在不带检索提示的查询上量的。以后带着提示重新量了，在这一条里加 "by_prompt": {提示版本: {"threshold", "evidence"}}；
+# 没有登记的版本沿用原来的门槛，状态里注明还没单独量过。
+PROMPT_UNMEASURED = "带提示的查询还没单独量过"
+
+
+def prompt_version(prompt):
+    """检索提示的版本：按提示的原文算，改了提示就是另一版，不会沿用别的版本的标定。"""
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:12]
 
 
 def model_key(identity):
@@ -28,7 +36,8 @@ def off_status():
     return {"status": "off", "threshold": None, "model_key": None, "vector_fp": None, "message": "相关度下限已关（旧参照取材）", "recommendation": None}
 
 
-def resolve(identity, vector_fp=None, registry=None):
+def resolve(identity, vector_fp=None, registry=None, prompt=""):
+    """prompt＝这次查询实际带的检索提示（不带就是空串，返回里也就没有提示那两项）。"""
     if identity is None:
         return {"status": "uncalibrated", "threshold": None, "model_key": None, "vector_fp": vector_fp, "message": UNCALIBRATED_MESSAGE, "recommendation": RECOMMENDATION}
     fp = VX.identity_fp(identity)
@@ -37,18 +46,26 @@ def resolve(identity, vector_fp=None, registry=None):
     key = model_key(identity)
     record = (CALIBRATIONS if registry is None else registry).get(key)
     result = {"status": "uncalibrated", "threshold": None, "model_key": key, "vector_fp": fp, "message": UNCALIBRATED_MESSAGE, "recommendation": RECOMMENDATION}
+    if prompt:
+        result.update(query_prompt=prompt_version(prompt), threshold_measured_with_prompt=False)
     if not record:
         return result
-    floor = record.get("threshold")
+    own = record.get("by_prompt", {}).get(prompt_version(prompt)) if prompt else None
+    measured = own if own is not None else record
+    floor = measured.get("threshold")
     if isinstance(floor, bool) or not isinstance(floor, (int, float)) or not math.isfinite(floor) or not -1 <= floor <= 1:
         raise ValueError("相关度标定门槛必须是 [-1, 1] 的有限数值")
-    if not record.get("evidence"):
+    if not measured.get("evidence"):
         raise ValueError("相关度标定缺少证据指纹")
     if fp in record.get("vector_fps", ()):
         basis = record.get("runtime_basis", {}).get(fp, "measured")
     else:
         basis = "same_file_unlisted_runtime"                          # 同一个模型文件（model_key 对得上），运行程序不在登记名单里：沿用门槛，注明未实测
     message = "沿用同模型文件的语义阈值；当前运行程序未实测" if basis in ("same_file_authorized_unmeasured", "same_file_unlisted_runtime") else "语义阈值已标定"
+    if prompt and own is None:
+        message += "；" + PROMPT_UNMEASURED
+    elif prompt:
+        result["threshold_measured_with_prompt"] = True
     return dict(result, status="calibrated", threshold=float(floor), message=message, recommendation=None, basis=basis)
 
 

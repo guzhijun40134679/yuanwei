@@ -9,16 +9,22 @@
 * 出错不冒充空结果：缺向量、绑定不符、坏引用、坏游标、坏截点都返回可识别的错误。
 """
 import json
+import threading
+import time
 import uuid
 import weakref
 
 from . import cuts as CU
 from . import encoding as EN
+from . import loadcache as LC
 from . import lstate as LS
 from . import pack as PK
+from . import rank as RK
 from . import retrieve as RT
+from . import vectors as VX
 from . import relevance as RL
 from . import view as LV
+from . import when as WH
 from .redact import redact_query
 from .errors import BadCursor, BadCut, CursorExcluded, ExcludedThisTurn, MissingVector, NotFound, NotVisible, VectorIdentityMismatch
 from .util import est_tokens_line
@@ -47,10 +53,17 @@ def attach_maps(state):
 class Snapshot:
     """某个截点上的只读世界（可以去掉一批要排除的消息）。"""
 
-    def __init__(self, reader, cut, exclude=frozenset()):
+    def __init__(self, reader, cut, exclude=frozenset(), cache=None):
         self.reader, self.cut = reader, cut
+        self.cache = cache                                                  # 这个库的读取缓存桶（在读库之前拿，见 Reader._sync）
+        self._local = threading.local()                                     # 每个线程一份索引 view
+        self._lock = threading.Lock()                                       # 核索引、建索引一次只让一个线程做
+        self._vec_seen = None                                               # 上次被取用时向量表的条数
+        self._reuse, self._backfill = 0, False                              # 换过几回新 view；下一次用索引前要不要看缺的向量补上没有
+        self._cleared = False                                               # 这份快照上见过向量被清：以后每次都看有没有补回来
         st = reader.store
         with st.read_tx():                                                  # 原话、锚点、整理状态在同一个读事务里取：有删除的时候不能一半新一半旧
+            self.del_ver = st.del_ver(reader.ns)                            # 取这批材料时的删除版本：之后要把它们写回库（续读游标）时带上
             if CU.is_v2(cut):
                 st.check_cut_v2(reader.ns, cut)
                 raw_rows = st.raw_messages(reader.ns, cut["raw_seq"])
@@ -74,7 +87,7 @@ class Snapshot:
         for r in raw_rows:
             if r["msg_id"] in self.excluded:
                 continue
-            date = r["msg_time"][:10] if isinstance(r["msg_time"], str) and len(r["msg_time"]) >= 10 else None
+            date = WH.local_date(r["msg_time"])                         # 按这台电脑的时区；msg_time 原样留着
             self.rows.append({"msg_id": r["msg_id"], "session_id": r["session_id"], "seq": r["seq"], "role": r["role"], "date": date, "content": r["content"],
                               "msg_time": r["msg_time"], "fingerprint": r["fingerprint"], "is_long": r["is_long"], "redacted": r.get("redacted", 0),
                               "unorganized": r["msg_id"] in unorganized})
@@ -90,34 +103,88 @@ class Snapshot:
         return self._maps
 
     def index(self):
-        if self._index is None:
-            self._index = self.reader.make_index(self)
-        return self._index
+        with self._lock:
+            base = self._index
+            backfill, self._backfill = self._backfill, False
+            if base is not None and not self._still_good(backfill or self._cleared):
+                base = self._index = None
+            if base is None:
+                base = self._index = self.reader.make_index(self)
+        got = getattr(self._local, "view", None)
+        if got is None or got[0] is not base or got[1] != self._reuse:
+            got = self._local.view = (base, self._reuse, base.view())
+        return got[2]
+
+    def _still_good(self, backfill):
+        """建好的索引还能不能接着用。在这次问题的向量写进库以后才核（和以前重建是同一个时点）。
+        用着的向量少了（清过向量）：每次都核，清掉的不许接着用。
+        当时缺的向量补上了没有：只在以前这时会重建的时候看（backfill），以前接着用旧索引的地方照旧接着用。
+        表里别的行多了少了影响不到结果。"""
+        base, store, fp = self._index, self.reader.store, self.reader.vector_fp
+        if not fp or not base.hybrid:                                       # 这份索引不用向量
+            return True
+        held, missing = base.vector_needs()
+        if held and len(store.vector_keys(fp, held)) != len(held):
+            self._cleared = True
+            return False
+        return not (backfill and missing and store.vector_keys(fp, missing))
+
+    def taken(self, count, renew):
+        """又被取用了一次。renew＝以前这时会整个重建：记在索引上的这一次的东西从头记。"""
+        if renew or count != self._vec_seen:
+            self._vec_seen = count
+            self._backfill = True
+        if renew:
+            self._reuse += 1
+            base = self._index
+            if base is not None:
+                base._qfail = None
 
 
 _READERS = weakref.WeakSet()
 
 
 def purge_all(db_path=None):
-    """删除以后：同进程里所有 Reader（同一个库的）清掉缓存的快照。别的进程在下次读时发现删除版本变了会丢弃。"""
+    """删除以后：同进程里所有 Reader（同一个库的）清掉缓存的快照，连同这个库的切词和向量缓存。别的进程在下次读时发现删除版本变了会丢弃。"""
+    with LC.lock:
+        LC.drop(db_path)
+        return _clear_snaps(db_path)
+
+
+def _clear_snaps(db_path):
     n = 0
-    for r in list(_READERS):
-        if db_path is None or getattr(r.store, "path", None) == db_path:
-            r._snaps.clear()
-            n += 1
+    with LC.lock:
+        for r in list(_READERS):
+            if db_path is None or getattr(r.store, "path", None) == db_path:
+                r._snaps.clear()
+                r._seen.clear()
+                n += 1
     return n
 
 
 class Reader:
-    def __init__(self, store, ns, cfg, index_version, vector_fp=None, embed_client=None, mapping=None, clock=None):
+    def __init__(self, store, ns, cfg, index_version, vector_fp=None, embed_client=None, mapping=None, clock=None, finding=None, today=None):
         self.store, self.ns, self.cfg, self.index_version = store, ns, cfg, index_version
+        self._finding = finding                                     # None＝按 cfg.search_version；给一个 rank.Finding 可以单独开关找法的某一项
+        self.today = today                                          # 按时间找的参照日来源（返回 datetime.date 的函数）；None＝本机的今天
         self.vector_fp, self.embed_client = vector_fp, embed_client
         self.mp = mapping or EN.load_mapping()
         self.clock = clock
-        self._snaps = {}
+        self._snaps = {}                                            # 缓存键 → 快照
+        self._seen = set()                                          # (缓存键, 向量条数)：以前快照按这个缓存，记着是为了知道「以前这时会不会重建」
         self.retrieval_log = []                                     # 混合模式每次选料用了什么检索（读取登记用）；scoped() 的视图共用同一个表
         _READERS.add(self)
         self.exclude = frozenset()                                  # 本轮排除：默认没有（没有轮次上下文的读取不做本轮排除）
+
+    @property
+    def finding(self):
+        return self._finding if self._finding is not None else RK.finding(self.cfg.search_version)
+
+    def query_text(self, query):
+        """实际送进向量模型的查询文字（找法 2 且编码模型是 Qwen3-Embedding 时前面带检索提示）。补查询向量和建索引后取查询向量用的是同一段。"""
+        if not self.finding.prefix or not self.vector_fp:
+            return query
+        return RK.query_prefix(self.store.identity(self.vector_fp)) + query
 
     # ---------------------------------------------------------------- 截点和快照
     def current_cut(self):
@@ -126,24 +193,65 @@ class Reader:
 
     def scoped(self, exclude):
         """一个排除了 exclude（消息编号集合）的读取视图；和原来的 Reader 共用库连接和快照缓存（缓存键带排除集合，不串）。"""
-        r = Reader(self.store, self.ns, self.cfg, self.index_version, self.vector_fp, self.embed_client, self.mp, self.clock)
+        r = Reader(self.store, self.ns, self.cfg, self.index_version, self.vector_fp, self.embed_client, self.mp, self.clock, self._finding, self.today)
         r.exclude = frozenset(exclude or ())
         r._snaps = self._snaps
+        r._seen = self._seen
         r.retrieval_log = self.retrieval_log
         return r
+
+    def _sync(self):
+        """每次读之前认一下世代：别的进程删过东西（或库换了）就把进程里这个库的缓存全丢掉。返回这次读取用的缓存桶。"""
+        path = getattr(self.store, "path", None)
+        bucket, stale = LC.get(path, self.store.read_epoch())
+        if stale:
+            _clear_snaps(path)
+        return bucket
 
     def snapshot(self, cut=None, exclude=None):
         cut = cut or self.current_cut()
         CU.check_shape(cut)
         ex = self.exclude if exclude is None else frozenset(exclude)
         v2 = CU.is_v2(cut)
+        cache = self._sync()
         key = (CU.FORMAT if v2 else 1, cut["raw_seq"] if v2 else cut["vclock"], cut["org_seq"], cut["index_version"] if v2 else self.index_version, self.ns, self.index_version,
-               self.cfg.retrieval, self.cfg.organize, self.vector_fp, self.store.vector_count(self.vector_fp) if self.vector_fp else 0, ex, self.store.del_ver(self.ns), self.blocked_reason())
-        if key not in self._snaps:
-            if len(self._snaps) > 4:
-                self._snaps.clear()
-            self._snaps[key] = Snapshot(self, cut, ex)
-        return self._snaps[key]
+               self.cfg.retrieval, self.cfg.organize, self.vector_fp, ex, self.store.del_ver(self.ns), self.blocked_reason(), self.cfg.vector_fallback, self.cfg.relevance_floor,
+               self.finding,                                        # 找法不同，索引（切词、向量取几个、前缀、按时间找）就不同
+               time.localtime().tm_gmtoff)                          # 进程开着的时候用户换了时区：快照里的日期要重新算
+        # 以前缓存键里还带向量条数（自己问一句就多一条查询向量，下一问整个重建），最多 5 个、满了全清。
+        # 现在快照按不带条数的键复用（索引每次用之前核，见 Snapshot._still_good）；那套记账照旧留着：以前会重建的那一刻，把记在索引上的东西清掉。
+        count = self.store.vector_count(self.vector_fp) if self.vector_fp else 0
+        mark = (key, count)
+        renew = mark not in self._seen
+        if renew and len(self._seen) > 4:
+            self._seen.clear()
+            for k in [k for k in list(self._snaps) if k != key]:
+                self._snaps.pop(k, None)
+        snap = self._snaps.get(key)
+        if snap is not None and snap.cache is not cache:           # 删除以前建的
+            self._snaps.pop(key, None)
+            snap = None
+        if snap is None:
+            snap = Snapshot(self, cut, ex, cache)
+            snap._vec_seen = count
+            if not self._register(key, snap, cache):      # 建的时候正好有删除：这份不留
+                return snap
+        else:
+            snap.taken(count, renew)
+        self._seen.add(mark)
+        return snap
+
+    def _register(self, key, snap, cache):
+        """把快照放进缓存。「缓存还有效吗」和「放进去」在删除清理用的那把锁里一起做：清理要么在前（这里看得出来，不放），要么在后（把它清掉）。
+        桶的世代还要和库里最新的对一次：清理跑完以后，旧世代的桶可能又被新建出来。在外层事务里读到的不一定是最新提交，这种时候不放。"""
+        with LC.lock:
+            if LC.current(getattr(self.store, "path", None)) is not cache:
+                return False
+            with self.store._gate():
+                if self.store.conn.in_transaction or self.store.read_epoch() != cache.epoch:
+                    return False
+            self._snaps[key] = snap
+            return True
 
     def _check_cursor_exclusion(self, d, pos):
         """续读游标里还没交的材料（从 pos 起的各条）碰上现在要排除的消息：旧游标不能绕过新的排除规则，要求重新查询，不悄悄重算剩下的页。"""
@@ -181,9 +289,12 @@ class Reader:
             raise VectorIdentityMismatch("混合模式需要配置向量的编码身份（vector_identity），现在没有")
         if not self.cfg.relevance_floor:
             return RL.off_status()
-        return RL.keyword_status() if self.cfg.retrieval != "hybrid" else RL.resolve(self.store.identity(self.vector_fp) if self.vector_fp else None, self.vector_fp)
+        if self.cfg.retrieval != "hybrid":
+            return RL.keyword_status()
+        identity = self.store.identity(self.vector_fp) if self.vector_fp else None
+        return RL.resolve(identity, self.vector_fp, prompt=RK.query_prefix(identity) if self.finding.prefix else "")   # 实际带的是哪一版检索提示
 
-    def embedder(self):
+    def embedder(self, cache=None):
         if self.cfg.retrieval != "hybrid" or self.relevance_policy()["status"] == "uncalibrated":
             return None
         if not self.vector_fp:
@@ -191,12 +302,13 @@ class Reader:
         if self.partial():
             if self.blocked_reason():
                 return None
-            return RT.PartialCacheEmbedder(self.store, self.vector_fp)
-        return RT.CacheEmbedder(self.store, self.vector_fp)
+            return RT.PartialCacheEmbedder(self.store, self.vector_fp, cache)
+        return RT.CacheEmbedder(self.store, self.vector_fp, cache)
 
     def make_index(self, snap):
         """快照的索引：partial 模式下被拦住（identity_drift）就整次降成关键词，并带上原因。"""
-        return RT.Index(snap.anchors, self.embedder(), degraded=self.blocked_reason() if self.partial() else None, relevance_policy=self.relevance_policy())
+        return RT.Index(snap.anchors, self.embedder(snap.cache), degraded=self.blocked_reason() if self.partial() else None, relevance_policy=self.relevance_policy(), tokens=snap.cache,
+                        finding=self.finding, messages=snap.by_id, today=self.today)
 
     def _prepare_query_vector(self, query):
         """给查询算向量（缓存里没有才去连服务）。strict：出错照旧往外抛。partial：连不上、被拒、回应坏了都不报错，返回原因（service_down／query_vector_unavailable），这一次只用关键词。"""
@@ -205,12 +317,12 @@ class Reader:
         if self.cfg.retrieval == "hybrid" and self.embed_client is not None:
             from . import vectors as VX
             if not self.partial():
-                VX.ensure_query_vectors(self.store, self.store.identity(self.vector_fp), [query], self.embed_client)
+                VX.ensure_query_vectors(self.store, self.store.identity(self.vector_fp), [self.query_text(query)], self.embed_client)
                 return None
             if self.blocked_reason():
                 return None
             try:
-                VX.ensure_query_vectors(self.store, self.store.identity(self.vector_fp), [query], self.embed_client, keep_first=True)
+                VX.ensure_query_vectors(self.store, self.store.identity(self.vector_fp), [self.query_text(query)], self.embed_client, keep_first=True)
             except VX.ServiceDown as e:
                 return VX.down_reason(e)
             except VX.ProviderError:
@@ -311,6 +423,8 @@ class Reader:
         """查记忆（参照档）。第一次调用定下这份结果（工作区、截点、索引版本、查询和取材配置、选中的有序原话），存在库里不再改；
         游标＝「结果编号:下一页的起点」，用同一个游标重取得到同一页，不会换成最新截点。只记本页实际交出的。"""
         from . import ranked_pages as RP
+        if cursor is not None:
+            self._sync()                                             # 续读不一定建快照：删过东西的话，缓存在这里就丢
         if self.cfg.recall_ranked_pages:
             if cursor is not None:
                 return RP.next_page(self, cursor, limit=limit_chars)
@@ -347,10 +461,10 @@ class Reader:
                 err = RP.oversize_empty(self, sel)
                 if err is not None:
                     raise err
-                self.store.put_cursor(cid, self.ns, "recall", self.clock() if self.clock else None, d)
+                self.store.put_cursor(cid, self.ns, "recall", self.clock() if self.clock else None, d, snap.del_ver)
                 return {"cursor": None, "has_more": False, "text": "（没有找到相关记录）", "delivered": [], "cut": snap.cut, "selected_total": 0,
                         "stop_reason": "no_hits", "config": d["config"]}
-            self.store.put_cursor(cid, self.ns, "recall", self.clock() if self.clock else None, d)
+            self.store.put_cursor(cid, self.ns, "recall", self.clock() if self.clock else None, d, snap.del_ver)
         first_page = (pos == 0 and off == 0)
         prev = d["chunks"][pos - 1 if off == 0 else pos] if (pos > 0 or off > 0) else None
         last_key = (prev["session_id"], prev["date"] or PK.NONE_DATE) if prev else None
@@ -367,6 +481,7 @@ class Reader:
         ruler = self.cfg.ruler_version
         limit = page_tokens or self.cfg.get_messages_page_tokens          # page_tokens：第二段按宿主单位核最终返回时缩小一页用；不给就是配置里的值
         if cursor is not None:
+            self._sync()
             cid, pos, off = self._split_token(cursor)
             cur = self.store.get_cursor(cid)
             if cur is None or cur["ns"] != self.ns or cur["kind"] != "get_messages":
@@ -410,7 +525,7 @@ class Reader:
             d = {"cut": snap.cut, "chunks": chunks, "exclude": sorted(snap.excluded), "ruler": self.cfg.ruler_version}
             cid = uuid.uuid4().hex[:16]
             pos, off = 0, 0
-            self.store.put_cursor(cid, self.ns, "get_messages", self.clock() if self.clock else None, d)
+            self.store.put_cursor(cid, self.ns, "get_messages", self.clock() if self.clock else None, d, snap.del_ver)
         out, used, i, o = [], 0, pos, off
         while i < len(d["chunks"]):
             ch = d["chunks"][i]

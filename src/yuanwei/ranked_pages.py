@@ -27,7 +27,10 @@ def oversize_empty(reader, selection):
 
 
 def config(reader):
-    return {k: getattr(reader.cfg, k) for k in ("recall_ranked_pages", "recall_page_tokens", "recall_page_chars", "ruler_version", "relevance_floor", "retrieval", "first_budget", "total_budget", "recall_budget", "pool_cap", "neighbors")} | {"index_version": reader.index_version, "vector_fp": reader.vector_fp}
+    out = {k: getattr(reader.cfg, k) for k in ("recall_ranked_pages", "recall_page_tokens", "recall_page_chars", "ruler_version", "relevance_floor", "retrieval", "first_budget", "total_budget", "recall_budget", "pool_cap", "neighbors")} | {"index_version": reader.index_version, "vector_fp": reader.vector_fp}
+    if reader.cfg.act_reminder:                                 # 页计划把末尾提醒算在里面，开关变了旧游标不能续；关着时和以前一样，不写这一项
+        out["act_reminder"] = True
+    return out
 
 
 def path_config(path):
@@ -97,6 +100,9 @@ def single_text(reader, data, indices, page, cursor, *, tool):
     text += RL.unorganized_notice(sorted(chunks, key=lambda ch: ch["seq"]))
     if page == 0 and data.get("first_suffix"):
         text += "\n" + data["first_suffix"]
+    if tool:
+        from .paging import reminder_tail
+        text += reminder_tail(reader.cfg)
     return text
 
 
@@ -131,6 +137,9 @@ def first(reader, selection, *, path=None, limit=None, tool=False, query=None, q
             text += "\n\n——yuanwei｜截点 %s｜没有命中的原话" % CU.label(data["cut"])
         if first_suffix:
             text += "\n" + first_suffix
+        if tool:
+            from .paging import reminder_tail
+            text += reminder_tail(reader.cfg)
         if not within(data, text) or (path is not None and not H.fits(path, text)[0]):
             from .paging import ReturnTooLarge
             raise ReturnTooLarge("空结果说明也超过显示上限")
@@ -140,7 +149,7 @@ def first(reader, selection, *, path=None, limit=None, tool=False, query=None, q
         return single_text(reader, data, indices, page, "%s:%d:0" % (cid, page + 1) if more else None, tool=tool)
     data["pages"] = make_plan(data["groups"], render, lambda text: within(data, text) and (path is None or H.fits(path, text)[0]))
     data["page_tool"] = tool
-    reader.store.put_cursor(cid, reader.ns, "recall", reader.clock() if reader.clock else None, data)
+    reader.store.put_cursor(cid, reader.ns, "recall", reader.clock() if reader.clock else None, data, selection["snapshot"].del_ver)
     return page(reader, data, cid, 0, path=path, tool=tool)
 
 

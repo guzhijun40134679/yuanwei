@@ -46,6 +46,8 @@ USER_HELP = """yuanwei：原委，给 AI 助手用的长期记忆（预览版）
   status hermes         看装得怎么样：装没装、读取范围、各工作区、整理用密钥从哪来、向量、Hermes 里有没有 NumPy、运行以来记了几轮、聊天平台本人登记及没记的条数
   owners set|list|delete [平台]     登记、查看、删除聊天平台的本人账号；set/delete 加 --yes 才改
   organize on|off|status [hermes]   整理开关：off＝不整理（不发请求、不花钱、不需要整理密钥，原话照常存和查；关着时封好的步以后打开再补）；默认开着；on/off 加 --yes 才改
+  note on|off|status [hermes]       便条开关：on＝每轮回答前先交一张从记忆里找的便条；off＝回到默认的只给工具；on/off 加 --yes 才改，改完重启 Hermes
+  note trial on|off|status [hermes] 只算不交：便条在后台照算，只记用时和条数，不交给助手；只在只给工具模式下起作用；on/off 加 --yes 才改，改完重启 Hermes
   key set|status|test|delete        整理用的密钥（输入时不显示；只放在你电脑上只有你能读的文件里）
   vectors setup|status|backfill|prune|serve|stop|remove-engine      本机向量（setup 开或换，status 看进度）
   conversations list|delete|status|resume [hermes]    管对话：看有哪些、删一段（加 --yes 才真的删）；不给 --db 就用 Hermes 接头的库，也可以写成 conversations list hermes
@@ -187,7 +189,7 @@ def _setup_main(argv, io=None, sys_=None):
             sp.add_argument("--read-scope", default=None, choices=["isolated", "life_all", "all_open"], help="读取范围。不给＝乙 life_all：在「生活」里能翻生活和所有项目，在项目里只翻这个项目自己；isolated（甲）＝每个工作区只读自己；all_open（丙）＝全部互通。写入永远只写当前工作区")
             sp.add_argument("--owner", action="append", default=[], metavar="平台:编号", help="聊天平台上哪个账号是你本人，例如 telegram:123456（可重复）。本机终端不用配")
             sp.add_argument("--skip-owner", action="append", default=[], metavar="平台", help="明确跳过该平台的本人账号登记；该平台的话不会记，可重复")
-            sp.add_argument("--mode", default="tools_only", choices=["tools_only", "reminder", "note", "directory"])
+            sp.add_argument("--mode", default=None, choices=["tools_only", "reminder", "note", "directory"], help="不给：沿用这个机器人原来的模式，第一次装是 tools_only（只给工具）")
             sp.add_argument("--src-path", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
             sp.add_argument("--config", dest="config_path")
             sp.add_argument("--spawn", default=None, choices=["off", "subprocess"])
@@ -356,7 +358,7 @@ def _vectors_main(argv, io=None, sys_=None):
             try:
                 out = EW.status(st, db, cfg)
                 from . import relevance_diagnostics as RDG
-                out["relevance"] = RDG.from_config(cfg)
+                out["relevance"] = RDG.from_config(cfg.for_mode((inst or {}).get("mode")))        # 便条模式的查询带检索提示，要照实说
                 if a.check and out.get("enabled"):
                     out["check"] = _vectors_check(st, cfg, sys_, db)
             finally:
@@ -825,6 +827,30 @@ def _secrets_main(argv):
     return 0 if rep.complete else 5
 
 
+def _note_main(argv):
+    """yuanwei note on|off|status [hermes]：便条开关；yuanwei note trial on|off|status [hermes]：只算不交开关。on/off 不带 --yes 只列计划。"""
+    from . import noteswitch as NS
+    from . import hermes_setup as HS
+    trial = argv[:1] == ["trial"]
+    if trial:
+        argv = argv[1:]
+        ap = SafeParser(prog="yuanwei note trial", allow_abbrev=False,
+                        description="只算不交：只给工具模式下，每一轮在后台照便条的办法算一张，只记时间、结果、用时和条数、字数，不交给助手，不记问句和原话。")
+    else:
+        ap = SafeParser(prog="yuanwei note", allow_abbrev=False, description="便条开关。另有 yuanwei note trial on|off|status：只算不交（便条在后台照算、不交给助手）。")
+    ap.add_argument("action", choices=list(NS.ACTIONS))
+    ap.add_argument("host", nargs="?", choices=["hermes"], default=None)
+    ap.add_argument("--hermes-home", default=None)
+    ap.add_argument("--yes", action="store_true", help="on/off 确认修改；不给只列计划")
+    a = ap.parse_args(argv)
+    try:
+        _out((NS.trial if trial else NS.settings)(a.hermes_home or _hermes_home_default(), action=a.action, apply=a.yes))
+        return 0
+    except HS.SetupRefused as e:
+        print(json.dumps({"error": e.code, "message": str(e)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+
 def main(argv=None):
     raw = list(sys.argv[1:] if argv is None else argv)
     bad = _argv_guard(raw)
@@ -847,6 +873,8 @@ def main(argv=None):
         return _owners_main(raw[1:])
     if raw and raw[0] == "organize":
         return _organize_main(raw[1:])
+    if raw and raw[0] == "note":
+        return _note_main(raw[1:])
     if raw and raw[0] == "doctor":
         return _doctor_main(raw)
     if raw[:2] == ["status", "hermes"]:

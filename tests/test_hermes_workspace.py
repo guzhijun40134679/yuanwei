@@ -232,12 +232,10 @@ def test_multi_workspace_materials_say_where_each_comes_from_and_the_receipt_lis
 
 def test_multi_workspace_get_messages_and_cursor_route_to_the_right_workspace(tmp_path):
     w = World(tmp_path, scope="all_open")
+    for key in TXT:                                              # Explicit legacy W-prefixed split-cursor contract.（接头开库时读取配置就定下来，要先设好）
+        w.mem(key).cfg.recall_ranked_pages = False
+        w.mem(key).cfg.recall_page_chars = 60
     life = w.adapter("/elsewhere")
-    life.cfg["recall_ranked_pages"] = False  # Explicit legacy W-prefixed split-cursor contract.
-    life.cfg["recall_page_chars"] = 50
-    for m in w.mems.values():
-        m.cfg.recall_ranked_pages = False
-        m.cfg.recall_page_chars = 60
     turn(life, 1, "普通")
     first = call(life, "recall", {"query": "咖喱 发布会 数据库 土豆 演示稿 蓝绿"})["text"]
     import re

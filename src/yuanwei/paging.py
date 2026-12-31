@@ -11,6 +11,7 @@ from . import cuts as CU
 from . import hosts as H
 from . import pack as PK
 from . import relevance as RL
+from . import rules as RULES
 from . import util as U
 from .errors import BadCursor, YuanweiError
 from .redact import redact_query
@@ -30,6 +31,11 @@ def _tail(tool, cut, n, cursor, first_page, boundary_always):
     if boundary_always or not first_page:
         out += "\n" + BOUNDARY
     return out
+
+
+def reminder_tail(cfg):
+    """读取工具成功返回末尾另起一行的那一句（act_reminder 开着才有）。要在核大小之前接上，不能事后拼。"""
+    return "\n" + RULES.ACT_REMINDER if cfg.act_reminder else ""
 
 
 def _search_page(attempt, cap):
@@ -52,7 +58,7 @@ def _search_page(attempt, cap):
 
 
 # ---------------------------------------------------------------- recall
-def _recall_page(reader, d, cid, pos, off, path):
+def _recall_page(reader, d, cid, pos, off, path, wrap=None):
     chunks, cut = d["chunks"], d["cut"]
     prev = chunks[pos - 1 if off == 0 else pos] if (pos > 0 or off > 0) else None
     last_key = (prev["session_id"], prev["date"] or PK.NONE_DATE) if prev else None
@@ -64,13 +70,26 @@ def _recall_page(reader, d, cid, pos, off, path):
         final = text + _tail("recall", cut, len(delivered), cursor, first_page, False)
         mids = {d["msg_id"] for d in delivered}
         final += RL.unorganized_notice([ch for ch in chunks if ch["msg_id"] in mids])
-        ok, _d = H.fits(path, final)
+        final += reminder_tail(reader.cfg)
+        ok, _d = H.fits(path, wrap(final) if wrap else final)
         return ok, {"text": final, "delivered": delivered, "cursor": cursor}
     return _search_page(attempt, reader.cfg.page_chars_cap())
 
 
-def recall_first(reader, query, keywords, budget, path, on_search=None, first_suffix=""):
-    """第一次调用：完整选料（可选关键词），把选中的有序原话存进游标，再装第一页。on_search(stats) 在选料返回后调（登记向量调用数）。"""
+def _mark_delivered(reader, cid, d, key, delivered, marks):
+    """游标上记「这一页交过了」。marks 给了（这一页还不一定交出去）就先放着，定了要交才做。"""
+    def mark():
+        d["delivered"][key] = delivered
+        reader.store.update_cursor(cid, d)
+    if marks is None:
+        mark()
+    else:
+        marks.append(mark)
+
+
+def recall_first(reader, query, keywords, budget, path, on_search=None, first_suffix="", wrap=None, marks=None):
+    """第一次调用：完整选料（可选关键词），把选中的有序原话存进游标，再装第一页。on_search(stats) 在选料返回后调（登记向量调用数）。
+    wrap、marks：几个工作区合起来交的时候用（见 tools.Held）。"""
     query = redact_query(query)                                                           # 查询路径：先过密钥过滤，再进向量请求和游标
     keywords = [redact_query(k) if isinstance(k, str) else k for k in keywords] if isinstance(keywords, (list, tuple)) else keywords
     sel = reader.select_multi(query, keywords, total_budget=budget)
@@ -88,7 +107,7 @@ def recall_first(reader, query, keywords, budget, path, on_search=None, first_su
         err = RP.oversize_empty(reader, sel)
         if err is not None:
             raise err
-        text = NO_HITS + "\n\n——yuanwei｜截点 %s｜没有命中的原话" % CU.label(snap.cut)
+        text = NO_HITS + "\n\n——yuanwei｜截点 %s｜没有命中的原话" % CU.label(snap.cut) + reminder_tail(reader.cfg)
         ok, _d = H.fits(path, text)
         if not ok:
             raise ReturnTooLarge("返回装不进这家宿主的单次上限")
@@ -100,16 +119,15 @@ def recall_first(reader, query, keywords, budget, path, on_search=None, first_su
     from . import ranked_pages as RP
     RP.bind(reader, d, path=path)
     cid = uuid.uuid4().hex[:16]
-    reader.store.put_cursor(cid, reader.ns, "recall", reader.clock() if reader.clock else None, d)
-    page = _recall_page(reader, d, cid, 0, 0, path)
+    reader.store.put_cursor(cid, reader.ns, "recall", reader.clock() if reader.clock else None, d, snap.del_ver)
+    page = _recall_page(reader, d, cid, 0, 0, path, wrap)
     if page is None:
         raise ReturnTooLarge("一条消息的一个字符加上说明也装不进这家宿主的单次上限")
-    d["delivered"]["0:0"] = page["delivered"]
-    reader.store.update_cursor(cid, d)
+    _mark_delivered(reader, cid, d, "0:0", page["delivered"], marks)
     return dict(page, cut=snap.cut, stats=stats, selected_total=len(chunks))
 
 
-def recall_next(reader, cursor, path):
+def recall_next(reader, cursor, path, wrap=None, marks=None):
     from . import ranked_pages as RP
     if reader.cfg.recall_ranked_pages:
         return RP.next_page(reader, cursor, path=path, tool=True)
@@ -123,11 +141,10 @@ def recall_next(reader, cursor, path):
     if pos >= len(d["chunks"]) or off > len(d["chunks"][pos]["content"]):
         raise BadCursor("续读游标指到的位置不在这份结果里")
     reader._check_cursor_exclusion(d, pos)                           # 换了轮次以后，旧游标不能绕过新的排除规则
-    page = _recall_page(reader, d, cid, pos, off, path)
+    page = _recall_page(reader, d, cid, pos, off, path, wrap)
     if page is None:
         raise ReturnTooLarge("一条消息的一个字符加上说明也装不进这家宿主的单次上限")
-    d["delivered"]["%d:%d" % (pos, off)] = page["delivered"]          # 同一页重取覆盖同一个键，不重复登记
-    reader.store.update_cursor(cid, d)
+    _mark_delivered(reader, cid, d, "%d:%d" % (pos, off), page["delivered"], marks)          # 同一页重取覆盖同一个键，不重复登记
     return dict(page, cut=d["cut"], stats=d.get("stats"), selected_total=len(d["chunks"]))
 
 
@@ -153,7 +170,7 @@ def _render_messages(res, cursor):
     return "\n".join(lines) + _tail("get_messages", res["cut"], len(res["messages"]), cursor, True, True) + RL.unorganized_notice(res["messages"])
 
 
-def get_messages_fit(reader, ids, before, after, cursor, path):
+def get_messages_fit(reader, ids, before, after, cursor, path, wrap=None):
     """返回 {"text", "messages"（msg_id、range）, "cursor", "cut"}。第一次调用按编号取；续读只给游标。每页的最终文字满足宿主路径的全部限制。"""
     tokens = _start_tokens(path, reader.cfg.get_messages_page_tokens, reader.cfg.ruler_version)
     start_cursor = cursor
@@ -162,8 +179,8 @@ def get_messages_fit(reader, ids, before, after, cursor, path):
         res = reader.get_messages(ids, before, after, start_cursor, fixed_cut, True, page_tokens=tokens)
         if fixed_cut is None and start_cursor is None:
             fixed_cut = res["cut"]
-        text = _render_messages(res, res["cursor"])
-        ok, _d = H.fits(path, text)
+        text = _render_messages(res, res["cursor"]) + reminder_tail(reader.cfg)
+        ok, _d = H.fits(path, wrap(text) if wrap else text)
         if ok:
             return {"text": text, "messages": [{"msg_id": m["msg_id"], "range": m["range"]} for m in res["messages"]], "cursor": res["cursor"], "cut": res["cut"]}
         if start_cursor is None and res["cursor"]:

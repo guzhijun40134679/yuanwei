@@ -700,6 +700,7 @@ class DeletionService:
             for k in [r[0] for r in cx.execute("SELECT k FROM store_meta WHERE k LIKE 'vec_skip:%' OR k LIKE 'vec_probe:%'").fetchall()]:
                 if k.split(":", 1)[1] != keep_fp[:10]:
                     cx.execute("DELETE FROM store_meta WHERE k=?", (k,))
+        purge_all(self.db_path)
         return n
 
     # ---------------------------------------------------------------- 阶段 2–5

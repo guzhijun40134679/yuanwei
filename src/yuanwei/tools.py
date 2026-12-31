@@ -37,6 +37,19 @@ class ToolResult:
         return "ToolResult(%s, %s, %r)" % (self.status, self.reason, self.text[:60])
 
 
+class Held:
+    """一次只取材、还没登记交付的读取（几个工作区合起来裁完才定交哪些）。wrap(整段文字)→最后实际交出的样子，分页按它核宿主上限。"""
+
+    def __init__(self, wrap=None):
+        self.wrap = wrap
+        self.ticket, self.spans = None, []
+        self.marks = []                         # 定了要交以后才做的登记（游标上的「已交过」）
+
+
+def _same(text):
+    return text
+
+
 def _short(v, n=40):
     s = v if isinstance(v, str) else repr(v)
     return s if len(s) <= n else s[:n] + "…"
@@ -82,7 +95,15 @@ class ToolSurface:
         with self._lock:
             return self._call(name, args, ident)
 
-    def _call(self, name, args, ident):
+    def prepare(self, name, args, ident, held):
+        """只取材、排版：不登记交付、不记「已交过」。调用方持锁；定了交哪些以后用 commit 登记。"""
+        return self._call(name, args, ident, held)
+
+    def commit(self, held, text):
+        """把实际交出的那一段登记成交付。返回 ToolResult。"""
+        return self._register(held.ticket, text, held.spans, {})
+
+    def _call(self, name, args, ident, held=None):
         if name not in ALL_TOOLS:
             return _err("unknown_tool", "没有这个工具：%s" % _short(name))
         if not isinstance(args, dict):
@@ -97,6 +118,7 @@ class ToolSurface:
         tk = self.acc.start_read(ident, name, {"ignored_args": ignored})
         if isinstance(tk, dict):
             return self._refused(tk)
+        tk.held = held
         try:
             if name != "status":                                                             # 允许的读取入口顺带检查要不要整理（第一段的约定）；status 不拉起
                 try:
@@ -147,6 +169,12 @@ class ToolSurface:
 
     # ---------------------------------------------------------------- 收尾：登记组装、返回前再核、按宿主核大小
     def _finish(self, tk, text, spans, meta):
+        if tk.held is not None:
+            tk.held.ticket, tk.held.spans = tk, spans
+            return ToolResult("ok", text, None, meta)
+        return self._register(tk, text, spans, meta)
+
+    def _register(self, tk, text, spans, meta):
         self.acc.assembled(tk, spans, text)
         out = self.acc.finish_read(tk, text, "mcp_return", profile=self.profile)
         if out["status"] == "refused":
@@ -154,6 +182,13 @@ class ToolSurface:
         if out["status"] == "error":
             return _err(out["reason"], out["text"])
         return ToolResult("ok", out["text"], None, dict(meta, delivery=out["delivery"]))
+
+    @staticmethod
+    def _held(tk):
+        """分页函数要的两项：只在合并几个工作区时有。"""
+        if tk.held is None:
+            return {}
+        return {"wrap": tk.held.wrap or _same, "marks": tk.held.marks}
 
     # ---------------------------------------------------------------- 读取视图：排除当前这一轮（可信接头绑定的消息）
     def _reader(self, tk):
@@ -169,7 +204,7 @@ class ToolSurface:
         if cursor is not None:
             if not isinstance(cursor, str) or not cursor or any(args.get(k) is not None for k in ("query", "keywords", "budget")):
                 return _err("bad_arguments", "翻页时只给 cursor，不要再给 query、keywords、budget。")
-            page = PG.recall_next(rd, cursor, path)
+            page = PG.recall_next(rd, cursor, path, **self._held(tk))
         else:
             q, kw, budget = args.get("query"), args.get("keywords"), args.get("budget")
             if not isinstance(q, str) or not q.strip():
@@ -182,7 +217,7 @@ class ToolSurface:
             dropped = [redact_query(k) for k in dropped]
             Q.normalize(q, kw)                                                                 # 别的关键词不合规：在任何检索之前报错
             self.acc.mark_search(tk)
-            page = PG.recall_first(rd, q, kw, budget, path, on_search=lambda st: st["vector_calls"] and self.acc.mark_vector(tk, st["vector_calls"]), first_suffix=Q.clip_note(dropped) if dropped and rd.cfg.recall_ranked_pages else "")
+            page = PG.recall_first(rd, q, kw, budget, path, on_search=lambda st: st["vector_calls"] and self.acc.mark_vector(tk, st["vector_calls"]), first_suffix=Q.clip_note(dropped) if dropped and rd.cfg.recall_ranked_pages else "", **self._held(tk))
             while rd.retrieval_log:                                                            # 混合模式：这一次用了什么检索、缺几条、什么原因，进读取登记
                 self.acc.event(tk, "retrieval", rd.retrieval_log.pop(0))
         meta = {"delivered": page["delivered"], "cursor": page["cursor"], "cut": page["cut"], "selected_total": page["selected_total"]}
@@ -191,7 +226,8 @@ class ToolSurface:
         text = page["text"]
         if cursor is None and dropped:
             if not rd.cfg.recall_ranked_pages:
-                text = text + "\n" + Q.clip_note(dropped)
+                tail = PG.reminder_tail(rd.cfg)                                    # 提醒要留在最末尾：丢词说明插在它前面
+                text = text[:len(text) - len(tail)] + "\n" + Q.clip_note(dropped) + tail
             meta["dropped_keywords"] = len(dropped)
         return self._finish(tk, text, page["delivered"], meta)
 
@@ -248,7 +284,7 @@ class ToolSurface:
             if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= MAX_CONTEXT:
                 return _err("bad_arguments", "%s 要是 0 到 %d 的整数。" % (nm, MAX_CONTEXT))
         self.acc.mark_search(tk)
-        res = PG.get_messages_fit(self._reader(tk), ids, before, after, cursor, path)
+        res = PG.get_messages_fit(self._reader(tk), ids, before, after, cursor, path, wrap=self._held(tk).get("wrap"))
         spans = [{"msg_id": m["msg_id"], "start": m["range"][0], "end": m["range"][1]} for m in res["messages"]]
         return self._finish(tk, res["text"], spans, {"messages": res["messages"], "cursor": res["cursor"], "cut": res["cut"]})
 
@@ -282,8 +318,8 @@ class ToolSurface:
         keep = len(body)
         while True:
             omitted = len([1 for b in body[keep:] if b.startswith("句 ")])
-            text = "\n".join([head] + body[:keep]) + (("\n（后面还有 %d 句没有列出）" % omitted) if keep < len(body) and omitted else "") + tail
-            ok, _d = H.fits(path, text)
+            text = "\n".join([head] + body[:keep]) + (("\n（后面还有 %d 句没有列出）" % omitted) if keep < len(body) and omitted else "") + tail + PG.reminder_tail(rd.cfg)
+            ok, _d = H.fits(path, self._held(tk).get("wrap", _same)(text))
             if ok:
                 break
             if keep == 0:

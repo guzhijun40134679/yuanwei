@@ -65,12 +65,28 @@ class Config:
     # 向量服务；还可以有：identity、runtime、timeout_query（10）、timeout_worker（60）、backfill_batch（16）、breaker_seconds（30）、worker_max_run_seconds（600）、backoff_seconds、allow_remote、weak_identity
     embedding: dict = dataclasses.field(default_factory=lambda: {"base_url": None, "api_key_env": None, "model": None, "timeout": 120})
     answer_timezone: str = "Asia/Bangkok"
+    # ---- 新设置一律加在最后：按位置传参的旧代码靠前面各项的次序
+    # 下面三项只管读取；None＝跟着模式走（见 for_mode），没调过 for_mode 的直接用法（库接口、命令行、MCP）按 1／0／False
+    search_version: Optional[int] = None      # 找法版本：1＝现行；2＝去英文常用词、向量取前 200、查询向量加检索提示、按时间找（便条模式默认 2）
+    recall_min_budget: Optional[int] = None   # 带了 budget 而且低于它就抬到它（仍不超过 total_budget）；0＝不设；没带 budget 的照旧（便条模式默认 8,000）
+    act_reminder: Optional[bool] = None       # recall、get_messages、attachments 成功返回的末尾加一句提醒（rules.ACT_REMINDER）（便条模式默认开）
+    note_timeout_s: float = 6.0               # 便条模式取材最多等几秒；要小于宿主外层的 8 秒
 
     def validate(self):
         if not isinstance(self.organize, bool):
             raise ConfigError("organize 只能是 true 或 false，实际 %r" % (self.organize,))
         if self.write_prompt not in PROMPT_VERSIONS:
             raise ConfigError("write_prompt 只能是 %s，实际 %r" % (PROMPT_VERSIONS, self.write_prompt))
+        if self.search_version is not None and (self.search_version not in (1, 2) or isinstance(self.search_version, bool)):
+            raise ConfigError("search_version 只能是 1 或 2（不设＝跟着模式走），实际 %r" % (self.search_version,))
+        v = self.recall_min_budget
+        if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 0):
+            raise ConfigError("recall_min_budget 要么不设（None），要么是 0 或正整数，实际 %r" % (v,))
+        if self.act_reminder is not None and not isinstance(self.act_reminder, bool):
+            raise ConfigError("act_reminder 只能是 true 或 false（不设＝跟着模式走），实际 %r" % (self.act_reminder,))
+        v = self.note_timeout_s
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < 8:
+            raise ConfigError("note_timeout_s 要是大于 0、小于 8 的秒数（Hermes 外层只等 8 秒），实际 %r" % (v,))
         if not isinstance(self.recall_ranked_pages, bool):
             raise ConfigError("recall_ranked_pages 必须是布尔值")
         for k in ("recall_page_tokens", "recall_page_chars", "recall_budget"):
@@ -105,13 +121,22 @@ class Config:
                 raise ConfigError("%s 必须是正整数" % k)
         return self
 
+    def for_mode(self, mode):
+        """返回一份把跟着模式走的项（None）换成实际值的副本：便条模式＝找法 2、带的额度最低 8,000、加提醒；其余模式＝找法 1、不设、不加。明写了的值不动。"""
+        note = mode == "note"
+        fill = {"search_version": 2 if note else 1, "recall_min_budget": 8000 if note else 0, "act_reminder": note}
+        return dataclasses.replace(self, **{k: v for k, v in fill.items() if getattr(self, k) is None})
+
     def page_chars_cap(self):
         """旧做法（按字符）的页上限：显式设了用显式值，没设就是 30,000。"""
         return self.recall_page_chars if self.recall_page_chars is not None else LEGACY_PAGE_CHARS
 
     def read_budgets(self, total_budget=None, first_budget=None):
         """（总额，第一遍）。recall_budget 开着：总额＝min(带的 total_budget 或 recall_budget，total_budget 上限)，第一遍＝min(first_budget，总额×2÷3 向下取整)；
-        recall_budget＝None（旧算法）：总额＝min(带的 total_budget 或 total_budget 上限，上限)，第一遍＝min(first_budget，总额)。"""
+        recall_budget＝None（旧算法）：总额＝min(带的 total_budget 或 total_budget 上限，上限)，第一遍＝min(first_budget，总额)。
+        recall_min_budget 设了：带的 total_budget 低于它先抬到它（上限照旧管）；没带的不受影响。"""
+        if total_budget and self.recall_min_budget and total_budget < self.recall_min_budget:
+            total_budget = self.recall_min_budget
         if self.recall_budget is None:
             total = min(total_budget or self.total_budget, self.total_budget)
             return total, min(first_budget or self.first_budget, total)

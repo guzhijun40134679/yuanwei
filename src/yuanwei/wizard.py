@@ -20,6 +20,7 @@ from . import hermes_profile as HP
 from . import hermes_setup as HS
 from . import keystore as KS
 from . import vectors as VX
+from .config import Config
 
 FUTURE_HOSTS = ("claude-code", "codex", "pi")
 NEW_FLAGS = ("preset", "provider", "provider_url", "provider_model", "provider_param", "api_key_env", "vectors", "embedding_model", "embedding_url", "download_model", "allow_remote_embedding",
@@ -372,7 +373,7 @@ def build_lines(ch, home, db, plan, key, vp, env=None):
     if pp.get("profile"):
         L.append(" 机器人      这是给机器人 %s 装：它会有自己单独的一个库，和主 Hermes、别的机器人互不相干；这一版只管你和它的一对一，群聊、机器人之间互发的消息不记也不查" % pp["profile"])
     for n in pp.get("notes") or []:
-        if n.startswith(("这个目录里已有的原委设置是从别的 Hermes", "这个目录里已有的原委设置没有记录它属于哪个家目录", "这个机器人目录里有一份从别处复制来的记忆库")):
+        if n.startswith(("原来的设置没有沿用", "这个目录里已有的原委设置是从别的 Hermes", "这个目录里已有的原委设置没有记录它属于哪个家目录", "这个机器人目录里有一份从别处复制来的记忆库")):
             L.append(" 注意        " + n)
     comp = ((env or {}).get("hermes") or {}).get("compat")
     if comp and comp.get("exit_code"):
@@ -569,15 +570,19 @@ def make_plan(ch, sys_, home, args, hermes_cmd):
     toml_path = os.path.join(home, "yuanwei", "yuanwei.toml")
     user_cfg = getattr(args, "config_path", None)
     if ch.get("organize") is None:                                              # 没表态（没给 --no-organize）：沿用已有设置里的开关，重装不会悄悄把关掉的整理又打开
+        ch["organize_kept"] = True                                              # 执行时在锁里再读一次
         ch["organize"] = _preserved_organize(toml_path)
     toml_text = None if user_cfg else _planned_toml(ch, home, vp, toml_path)          # 计划阶段先算好新内容，和已有文件比；向量的编码身份要核验以后才知道，已有的设置里选择没变就沿用它的身份来比（核验后身份若变了，那时才更新并备份）
     kw = dict(hermes_home=home, db=args.db, read_scope=args.read_scope, owners=_owners(args), mode=args.mode, src_path=args.src_path, replace_provider=args.replace_provider,
               config_path=user_cfg or toml_path, spawn=args.spawn, hermes_cmd=hermes_cmd, config_method=args.config_method, toml_text=toml_text)
-    plan = {"plan": HS._public(HS.plan_install(**kw)), "kw": kw}
+    full = HS.plan_install(**kw)                                                # mode＝None：沿用原来的，这里只是给计划看；写的时候在锁里再定
+    plan = {"plan": HS._public(full), "kw": kw}
     from . import hermes_workspace as HW
     plan["read_scope_label"] = {"isolated": "甲（每个工作区只翻自己）", "life_all": "乙（生活能翻全部，项目只翻自己）", "all_open": "丙（全部互通）"}.get(args.read_scope or HW.DEFAULT_SCOPE)
     db = args.db or os.path.join(home, "yuanwei", "yuanwei.sqlite")
     lines = build_lines(ch, home, db, plan, key, vp, env)
+    if not args.mode and full["_mode"] == "note":
+        lines.append(" 便条        开（沿用你原来的设置；要关：yuanwei note off）")
     from . import owner_diagnostics as OD
     chat_owners = OD.status(home, owners=kw["owners"], env=sys_.env)
     lines.extend(" 聊天平台    " + row["message"] for row in chat_owners["platforms"])
@@ -669,10 +674,11 @@ def apply_plan(ch, pl, sys_, home, args, io=None):
     if ch["key"]["choice"] == "enter":
         KS.write_global_key(prov["key_env"], ch["key"]["value"], sys_.env)
         steps.append("key")
-    kw = dict(pl["plan"]["kw"])
-    if kw.get("config_path") and not getattr(args, "config_path", None):
-        kw["toml_text"] = build_toml(ch, home, identity, weak, query_timeout=_preserved_query_timeout(ch, kw["config_path"]))
-    res = HS.apply_install(**kw)
+    with HS.settings_lock(home):                                             # 上面的下载、核验可能很久：要沿用的设置现在在锁里重读
+        kw, ch = _current_settings(pl, ch, home)
+        if kw.get("config_path") and not getattr(args, "config_path", None):
+            kw["toml_text"] = build_toml(ch, home, identity, weak, query_timeout=_preserved_query_timeout(ch, kw["config_path"]))
+        res = HS.apply_install(**kw)
     if identity:
         _store_probe(home, args, kw, identity, res, sys_, rt, vec)
     if vec["mode"] == "llamacpp":
@@ -684,6 +690,35 @@ def apply_plan(ch, pl, sys_, home, args, io=None):
     if identity and getattr(args, "config_path", None):
         out["identity"] = identity                                            # 用户自己的配置文件：原委不改它，把要加的身份给出来
     return out
+
+
+def _current_settings(pl, ch, home):
+    """锁里调：(安装参数, 选择)，其中要沿用的部分按现在的设置。pl["from_installed"]（改向量）：库、读取范围、本人名单这些也取现在装着的。"""
+    kw = dict(pl["plan"]["kw"])
+    toml_path = os.path.join(home, "yuanwei", "yuanwei.toml")
+    if pl.get("from_installed"):
+        kw.update(_installed_now(home))
+        if os.path.abspath(kw["config_path"]) == os.path.abspath(toml_path) and os.path.exists(toml_path):
+            try:
+                ch = dict(ch, provider=provider_from_cfg(Config.load(toml_path)))
+            except Exception as e:                                           # noqa: BLE001
+                _refuse("vectors_settings_changed", "读不了原委的配置文件（%s）：没改任何配置。" % type(e).__name__)
+    if ch.get("organize_kept"):
+        ch = dict(ch, organize=_preserved_organize(toml_path))
+    return kw, ch
+
+
+def _installed_now(home):
+    """现在装着的设置里，重新装要原样带过去的几项。读不了、不属于这个家目录：拒绝。模式和只算不交开关由安装那一步自己沿用。"""
+    try:
+        with open(os.path.join(home, "yuanwei", "config.json"), encoding="utf-8") as f:
+            c = json.load(f)
+    except (OSError, ValueError):
+        c = None
+    if not isinstance(c, dict) or not HP.home_check(c, home)["ok"]:
+        _refuse("vectors_settings_changed", "原委设置在这次操作中变了或读不了：请重试。")
+    return dict(db=c.get("db"), read_scope=c.get("read_scope"), owners=c.get("owners") or {}, src_path=c.get("src_path"), spawn=c.get("spawn"),
+                config_path=c.get("config_path") or os.path.join(home, "yuanwei", "yuanwei.toml"))
 
 
 def user_id(home):
@@ -1174,7 +1209,7 @@ def vectors_setup(a, io, sys_, home, inst, cfg):
         else:
             _refuse("missing_vectors", "不在终端里：请用 --vectors ollama|lmstudio|custom 说明要用哪个（只想看计划就不加 --yes）")
         ch = {"host": "hermes", "preset": {"id": "vectors", "name": "向量", "label": ""}, "provider": prov, "vectors": vec, "key": {"choice": "env_or_file", "value": None, "test": False},
-              "organize": cfg.organize}                                      # 改向量会重写 yuanwei.toml：整理开关照原样带过去，不能因为换了向量就把关掉的整理又打开
+              "organize": cfg.organize, "organize_kept": True}               # 改向量会重写 yuanwei.toml：整理开关照原样带过去，不能因为换了向量就把关掉的整理又打开
         cmds = {k: v for k, v in (("ollama", a.ollama_cmd), ("lmstudio", a.lms_cmd)) if v}
         vp = vector_plan(sys_, ch, home, cmds, None, a.hermes_python)
         lines = []
@@ -1190,11 +1225,14 @@ def vectors_setup(a, io, sys_, home, inst, cfg):
                 lines.append(" 向量        %s · %s（%s）%s" % ((CT.runtime(vec["mode"]) or {"name": "自己的向量服务"})["name"], vec["model"], vec["url"],
                                                         "；需要下载模型" + ("（你已同意）" if vec["download"] else "：还没同意（--download-model）") if vp.get("needs_download") else ""))
         user_toml = inst.get("config_path") and os.path.abspath(inst["config_path"]) != os.path.abspath(os.path.join(home, "yuanwei", "yuanwei.toml"))
-        kw = dict(hermes_home=home, db=inst.get("db"), read_scope=inst.get("read_scope"), owners=inst.get("owners") or {}, mode=inst.get("mode") or "tools_only", src_path=inst.get("src_path"),
+        kw = dict(hermes_home=home, db=inst.get("db"), read_scope=inst.get("read_scope"), owners=inst.get("owners") or {}, mode=None, src_path=inst.get("src_path"),
                   replace_provider=False, config_path=inst.get("config_path") or os.path.join(home, "yuanwei", "yuanwei.toml"), spawn=inst.get("spawn"), hermes_cmd=None, config_method="yaml", toml_text=None)
         io.say("将要做的事（还没有改任何东西）：")
         for l in lines:
             io.say(l)
+        why = HS.kept_settings(home)["why"]
+        if why:
+            io.say(" 注意        原来的设置没有沿用（%s）：模式会改回默认的只给工具，只算不交开关是关的。" % why)
         if user_toml:
             io.say(" 你用自己的配置文件（%s）：原委不改它。请你自己加这几行：" % inst["config_path"])
             ident_note = "（核验后会给出 identity 那一行）"
@@ -1209,10 +1247,13 @@ def vectors_setup(a, io, sys_, home, inst, cfg):
             io.say("加 --yes 才会真的改")
             return 0
         args2 = SimpleNamespace(config_path="__user__" if user_toml else None, pull_timeout=a.pull_timeout, ignore_probe_failure=True, hermes_python=a.hermes_python)
-        pl = {"plan": {"kw": kw}, "vp": vp}
+        pl = {"plan": {"kw": kw}, "vp": vp, "from_installed": True}
         if vec["mode"] == "none":
-            kw["toml_text"] = build_toml(ch, home) if not user_toml else None
-            res = HS.apply_install(**kw) if kw["toml_text"] else {"changed": False}
+            if not user_toml:
+                with HS.settings_lock(home):
+                    kw, ch = _current_settings(pl, ch, home)
+                    kw["toml_text"] = build_toml(ch, home)
+                    HS.apply_install(**kw)
             io.say("已关掉向量。")
             _leave_engine(old, home, io)
             return 0

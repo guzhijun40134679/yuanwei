@@ -40,11 +40,12 @@ def select_multi(reader, query, keywords=None, total_budget=None, first_budget=N
             if reader.vector_fp is None:
                 from .errors import VectorIdentityMismatch
                 raise VectorIdentityMismatch("混合模式需要配置向量的编码身份（vector_identity），现在没有")
+            texts = [reader.query_text(q) for q in norm["queries"]]
             if not reader.partial():
-                VX.ensure_query_vectors(reader.store, reader.store.identity(reader.vector_fp), norm["queries"], counter)      # 所有查询文字一次批量补齐缺的向量
+                VX.ensure_query_vectors(reader.store, reader.store.identity(reader.vector_fp), texts, counter)      # 所有查询文字一次批量补齐缺的向量
             elif not reader.blocked_reason():
                 try:
-                    VX.ensure_query_vectors(reader.store, reader.store.identity(reader.vector_fp), norm["queries"], counter, keep_first=True)
+                    VX.ensure_query_vectors(reader.store, reader.store.identity(reader.vector_fp), texts, counter, keep_first=True)
                 except VX.ServiceDown as e:
                     qreason = VX.down_reason(e)
                 except VX.ProviderError:

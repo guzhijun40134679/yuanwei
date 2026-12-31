@@ -7,14 +7,20 @@
 * 卸载顺序：① 先把插件文件换成空壳（还没重启的 Hermes 不报错）② 撤掉 config.yaml 里自己的那一行 ③ 确认 Hermes 已经重新加载（--host-reloaded）以后才删文件。
   不碰别的接头，也不碰 Hermes 全局的信任记录。装的时候提醒用户重启 Hermes。
 * config.yaml 用逐行文本编辑（基础包只用标准库，没有 YAML 库）：只认顶层 memory: 块和块里的 provider: 行；别的行一个字节都不动。
+* 凡是写 config.json、yuanwei.toml、install.json 的命令（这里的安装和卸载，便条、只算不交、整理、本人账号、改向量）都先拿同一把锁（settings_lock），锁里重新读、重新核、再写。
+* 要连安装记录一起改的文件：先把「哪个文件、旧指纹、新指纹」记进 install.json 的 pending（待完成）一栏，再换文件，再清掉这一栏。中途停下的，
+  下一个要写的命令先收尾（resolve_pending）；只读的命令按同样的规则判断，不写。
 """
 import contextlib
 import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
+import threading
 import time
+import uuid
 from pathlib import Path
 
 PLUGIN_REL = "plugins/yuanwei"
@@ -46,8 +52,172 @@ def _sha(b):
     return hashlib.sha256(b if isinstance(b, bytes) else b.encode("utf-8")).hexdigest()
 
 
+# ---------------------------------------------------------------- 改设置的锁和没做完的改动
+LOCK_WAIT = 10.0                                            # 等锁最多几秒
+TMP_MARK = ".yuanwei-tmp-"                                  # 换文件用的临时文件名里带它：进程被杀留下的，下一个要写的命令删掉
+_HELD = threading.local()
+
+
+@contextlib.contextmanager
+def settings_lock(hermes_home):
+    """同一个 Hermes 家目录一把锁。锁加在家目录本身上，不多出任何文件；同一个线程里可以套着拿。等不到就拒绝。"""
+    try:
+        import fcntl
+    except ImportError:                                     # 没有 fcntl 的系统：不加锁
+        yield
+        return
+    key = os.path.realpath(str(hermes_home))
+    held = _HELD.__dict__.setdefault("homes", set())
+    if key in held:
+        yield
+        return
+    made = not os.path.exists(key)
+    try:
+        if made:
+            os.makedirs(key, exist_ok=True)
+        fd = os.open(key, os.O_RDONLY)
+    except OSError as e:
+        raise SetupRefused("settings_lock_failed", "没能锁住 Hermes 家目录（%s）：没有改设置。" % type(e).__name__) from e
+    try:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise SetupRefused("settings_busy", "另一个原委命令正在改设置，稍后再试。")
+                time.sleep(0.05)
+            except OSError as e:
+                raise SetupRefused("settings_lock_failed", "没能锁住 Hermes 家目录（%s）：没有改设置。" % type(e).__name__) from e
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
+    finally:
+        os.close(fd)
+        if made:
+            with contextlib.suppress(OSError):              # 这次为了上锁建的、最后还是空的
+                os.rmdir(key)
+
+
+def atomic_write(path, data, mode=None):
+    """换文件：先写同目录的临时文件再换名，中途停下只会是旧内容或新内容。path 是符号链接就换它指着的文件（和直接写一样）。
+    mode 不给：已有的文件沿用原来的权限，新文件照系统默认。"""
+    target = os.path.realpath(str(path))
+    if mode is None:
+        with contextlib.suppress(FileNotFoundError):
+            mode = stat.S_IMODE(os.stat(target).st_mode)
+    tmp = os.path.join(os.path.dirname(target), ".%s%s%s" % (os.path.basename(target).lstrip("."), TMP_MARK, uuid.uuid4().hex[:12]))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def manifest_bytes(man):
+    return (json.dumps(man, ensure_ascii=False, indent=1, sort_keys=True) + "\n").encode("utf-8")
+
+
+def resolve_pending(hermes_home, man, keep_modified=False):
+    """安装记录里有「待完成」：文件还是旧的就按旧的收尾，已经是新的就按新的收尾，两样都不是就按「被改过」拒绝。只算不写，返回去掉这一栏的记录；没有这一栏原样返回。
+    keep_modified（卸载、看状态用）：两样都不是的不拒绝，记录里的指纹和它对不上，照「被改过」对待。"""
+    if not isinstance(man, dict) or "pending" not in man:
+        return man
+    out = dict(man)
+    entries = out.pop("pending")
+    try:
+        entries = [(e["file"], e["old"], e["new"]) for e in entries]
+        files = out["files"] = dict(man["files"])
+    except (TypeError, KeyError, ValueError):
+        raise SetupRefused("install_unreadable", "原委安装记录里「待完成」那一栏格式不对；没有改设置。")
+    for rel, old, new in entries:
+        p = Path(hermes_home) / rel
+        cur = _sha(p.read_bytes()) if p.exists() else None
+        if cur == new:
+            files[rel] = new
+        elif cur == old:
+            continue
+        elif keep_modified:
+            files.setdefault(rel, new)
+        else:
+            raise SetupRefused("config_modified" if rel.startswith("yuanwei/") else "plugin_file_modified",
+                               "%s 上次改到一半停下，现在既不是改之前的、也不是改之后的内容（被改过）：不覆盖，请先核对设置。" % p)
+    return out
+
+
+def _sweep(hermes_home):
+    """锁里调：删掉自己换文件时留下的临时文件。"""
+    for d in (Path(hermes_home) / "yuanwei", Path(hermes_home) / PLUGIN_REL):
+        if d.is_dir():
+            for p in d.glob(".*" + TMP_MARK + "*"):
+                with contextlib.suppress(OSError):
+                    p.unlink()
+
+
+def recover(hermes_home):
+    """要写的命令在锁里先调：上次中途停下的改动先收尾。安装记录是符号链接、读不了的不动，由各命令自己的核对去拒绝。"""
+    _sweep(hermes_home)
+    mp = Path(hermes_home) / "yuanwei" / "install.json"
+    if mp.is_symlink() or not mp.is_file():
+        return
+    try:
+        man = json.loads(mp.read_bytes())
+    except (OSError, ValueError):
+        return
+    if isinstance(man, dict) and "pending" in man:
+        atomic_write(mp, manifest_bytes(resolve_pending(hermes_home, man)))
+
+
+def kept_settings(hermes_home):
+    """这个机器人已有设置里重装可以沿用的两样：{"mode", "note_trial", "why"}。没有设置：三项都是 None。
+    核过才沿用：属于这个家目录；目录和两个文件都不是符号链接；config.json 的指纹和安装记录一样（上次没做完的先按收尾规则算）。核不过：why 写原因，两样都是 None。"""
+    from . import hermes_profile as HP
+    from .modes import MODES
+    none = {"mode": None, "note_trial": None, "why": None}
+    d = Path(hermes_home) / "yuanwei"
+    cp, mp = d / "config.json", d / "install.json"
+    if not (cp.exists() or cp.is_symlink()):
+        return none
+    if d.is_symlink() or cp.is_symlink() or mp.is_symlink():
+        return dict(none, why="原委设置是符号链接")
+    try:
+        raw = cp.read_bytes()
+        old = json.loads(raw)
+    except (OSError, ValueError):
+        return dict(none, why="原来的 config.json 读不了")
+    if not isinstance(old, dict) or not HP.home_check(old, str(hermes_home))["ok"]:
+        return dict(none, why="原来的设置不属于这个 Hermes，或归属无法确认")
+    try:
+        man = resolve_pending(hermes_home, json.loads(mp.read_bytes()))
+    except (OSError, ValueError):
+        return dict(none, why="没有可读的安装记录")
+    except SetupRefused:
+        return dict(none, why="原来的设置被改过")
+    if not isinstance(man, dict) or not isinstance(man.get("files"), dict) or man["files"].get("yuanwei/config.json") != _sha(raw):
+        return dict(none, why="config.json 被改过，或没有安装指纹")
+    mode, trial = old.get("mode"), old.get("note_trial")
+    return {"mode": mode if mode in MODES else None, "note_trial": trial if isinstance(trial, bool) else None, "why": None}
+
+
+def kept_mode(hermes_home, given=None):
+    """安装时用哪种模式：给了 --mode 就用它；没给就沿用这个机器人已有设置里核过的（重装不会悄悄把开着的便条关掉）；没有、核不过，都是默认的只给工具。"""
+    return given or kept_settings(hermes_home)["mode"] or "tools_only"
+
+
 def config_json_text(opts):
     d = {"hermes_home": opts.get("hermes_home"), "db": opts["db"], "read_scope": opts["read_scope"], "owners": opts["owners"], "mode": opts["mode"], "spawn": opts.get("spawn") or "subprocess", "src_path": opts.get("src_path"), "config_path": opts.get("config_path")}
+    if opts.get("note_trial") is not None:                     # 只算不交开关：没开过的人，这个文件里没有这一项
+        d["note_trial"] = opts["note_trial"]
     return json.dumps(d, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
 
 
@@ -330,10 +500,12 @@ def plan_install(hermes_home, db=None, mode="tools_only", src_path=None, replace
     db_is_default = not db
     db = db or str(Path(hermes_home) / "yuanwei" / "yuanwei.sqlite")              # 库跟着这个分身的 hermes_home 走；工作区是库里的一个分区
     from . import hermes_profile as HP
-    opts = dict(hermes_home=HP.norm(hermes_home), db=db, mode=mode, src_path=src_path, config_path=config_path, spawn=spawn, read_scope=read_scope, owners=owners, toml_text=toml_text)   # 记下「这份设置属于哪个家目录」：复制到别的档案以后插件认得出来
+    kept = kept_settings(hermes_home)                                              # mode＝None：沿用原来的。这里现读现定，apply_install 是在锁里调的
+    given, mode = mode, mode or kept["mode"] or "tools_only"
+    opts = dict(note_trial=kept["note_trial"], hermes_home=HP.norm(hermes_home), db=db, mode=mode, src_path=src_path, config_path=config_path, spawn=spawn, read_scope=read_scope, owners=owners, toml_text=toml_text)   # 记下「这份设置属于哪个家目录」：复制到别的档案以后插件认得出来
     method = _choose_method(config_method, hermes_cmd)
     h, cfgp, _ = _paths(hermes_home)
-    man = _manifest(hermes_home)
+    man = resolve_pending(hermes_home, _manifest(hermes_home))
     want = _contents(opts)
     plugin_dir = h / PLUGIN_REL
     if plugin_dir.exists() and man is None:
@@ -397,10 +569,18 @@ def plan_install(hermes_home, db=None, mode="tools_only", src_path=None, replace
         notes.append("设置用 Hermes 自己的命令改（hermes config set %s yuanwei），不直接改它的 YAML。" % MEMORY_PROVIDER_KEY)
     else:
         notes.append("没有找到能用的 hermes config set 命令，改用逐行编辑 config.yaml（只动 memory.provider 这一行）。")
-    return {"profile": pname, "copied_from": (copied_info(h) or {}).get("recorded_home") if copied else None, "actions": actions, "unchanged": unchanged, "backups": backups, "notes": notes, "config_method": method, "config_format_version": _format_version(text), "_edit": edit, "_new_text": new_text, "_want": want, "_man": man, "_cfgp": cfgp, "_cmd": hermes_cmd}
+    if kept["why"]:
+        notes.append("原来的设置没有沿用（%s）：%s" % (kept["why"], "这次按默认的只给工具装（要别的模式加 --mode），只算不交开关是关的。" if given is None else "这次按你给的 --mode 装，只算不交开关是关的。"))
+    return {"_mode": mode, "profile": pname, "copied_from": (copied_info(h) or {}).get("recorded_home") if copied else None, "actions": actions, "unchanged": unchanged, "backups": backups, "notes": notes, "config_method": method, "config_format_version": _format_version(text), "_edit": edit, "_new_text": new_text, "_want": want, "_man": man, "_cfgp": cfgp, "_cmd": hermes_cmd}
 
 
 def apply_install(**opts):
+    with settings_lock(opts["hermes_home"]):
+        recover(opts["hermes_home"])
+        return _install_locked(opts)
+
+
+def _install_locked(opts):
     plan = plan_install(**opts)
     h, _cfgp0, mp = _paths(opts["hermes_home"])
     cfgp = plan["_cfgp"] if plan["config_method"] == "hermes_cli" else _cfgp0
@@ -421,13 +601,33 @@ def apply_install(**opts):
         man["previous_provider"] = edit["previous"]
         man["provider_line_inserted"] = edit["line_inserted"]
         man["memory_block_inserted"] = edit["block_inserted"]
-        if edit["kind"] == "cli_set":
-            r = _run(plan["_cmd"], opts["hermes_home"], "config", "set", MEMORY_PROVIDER_KEY, "yuanwei")
-            if r.returncode != 0 or _cli_get(plan["_cmd"], opts["hermes_home"]) != "yuanwei":
-                raise SetupRefused("hermes_config_set_failed", "hermes config set 没有成功（备份在 %s）：%s" % (man["config_backup"], (r.stderr or r.stdout)[-200:]))
-        else:
-            cfgp.parent.mkdir(parents=True, exist_ok=True)
-            cfgp.write_text(plan["_new_text"], encoding="utf-8")
+        man.pop("reverted", None)                                             # 上次卸到一半撤掉过；现在又写上了，下次卸载要再撤一次
+    pending = []                                                              # 要换哪些文件、换之前和换之后的指纹：连同原来的提供者先记下，中途停了认得回来
+    for a in plan["actions"]:
+        if a["kind"] == "write_file":
+            p = Path(a["path"])
+            pending.append({"file": os.path.relpath(a["path"], h), "old": _sha(p.read_bytes()) if p.exists() else None, "new": a["sha256"]})
+    before = mp.read_bytes() if mp.exists() else None
+    made = not mp.parent.exists()
+    mp.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(mp, manifest_bytes(dict(man, pending=pending) if pending else man))
+    if edit["kind"] != "noop":
+        try:
+            if edit["kind"] == "cli_set":
+                r = _run(plan["_cmd"], opts["hermes_home"], "config", "set", MEMORY_PROVIDER_KEY, "yuanwei")
+                if r.returncode != 0 or _cli_get(plan["_cmd"], opts["hermes_home"]) != "yuanwei":
+                    raise SetupRefused("hermes_config_set_failed", "hermes config set 没有成功（备份在 %s）：%s" % (man["config_backup"], (r.stderr or r.stdout)[-200:]))
+            else:
+                cfgp.parent.mkdir(parents=True, exist_ok=True)
+                cfgp.write_text(plan["_new_text"], encoding="utf-8")
+        except (SetupRefused, OSError, subprocess.SubprocessError):           # 提供者没改成：别的文件都还没动，安装记录放回原样
+            if before is None:
+                mp.unlink()
+                if made:
+                    mp.parent.rmdir()
+            else:
+                atomic_write(mp, before)
+            raise
     for a in plan["actions"]:
         if a["kind"] == "write_file":
             p = Path(a["path"])
@@ -437,11 +637,10 @@ def apply_install(**opts):
                 b = _unique_backup(p, time.strftime("%Y%m%dT%H%M%S"))
                 copy_with_same_mode(p, b)
                 a["backup_made"] = b.name
-            p.write_text(plan["_want"][rel], encoding="utf-8")
+            atomic_write(p, plan["_want"][rel].encode("utf-8"))
     for rel, text in plan["_want"].items():
         man["files"][rel] = _sha(text)
-    mp.parent.mkdir(parents=True, exist_ok=True)
-    mp.write_text(json.dumps(man, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    atomic_write(mp, manifest_bytes(man))
     return {"applied": True, "changed": True, "plan": _public(plan), "restart_hermes": True}
 
 
@@ -476,8 +675,19 @@ def _public(plan):
 
 # ---------------------------------------------------------------- 卸载
 def apply_uninstall(hermes_home, host_reloaded=False, dry_run=False, hermes_cmd=None):
+    if dry_run:
+        return _uninstall_locked(hermes_home, host_reloaded, True, hermes_cmd)
+    with settings_lock(hermes_home):
+        _sweep(hermes_home)
+        return _uninstall_locked(hermes_home, host_reloaded, False, hermes_cmd)
+
+
+def _uninstall_locked(hermes_home, host_reloaded, dry_run, hermes_cmd):
     h, cfgp, mp = _paths(hermes_home)
-    man = _manifest(hermes_home)
+    raw = _manifest(hermes_home)
+    man = resolve_pending(hermes_home, raw, keep_modified=True)                  # 上次中途停下的：认得出的收尾，两样都不是的照「被改过」不删
+    if not dry_run and man != raw:
+        atomic_write(mp, manifest_bytes(man))
     steps, changed, pending = [], False, []
     if man is None:
         return {"changed": False, "steps": steps, "pending": pending, "note": "没有找到原委的安装记录（install.json）：什么都没动"}
@@ -492,8 +702,10 @@ def apply_uninstall(hermes_home, host_reloaded=False, dry_run=False, hermes_cmd=
             steps.append({"step": "neutral_shell", "status": "kept_modified"})
         else:
             if not dry_run:
-                ini.write_text(neutral_text(), encoding="utf-8")
+                atomic_write(mp, manifest_bytes(dict(man, pending=[{"file": "plugins/yuanwei/__init__.py", "old": cur, "new": _sha(neutral_text())}])))
+                atomic_write(ini, neutral_text().encode("utf-8"))
                 files["plugins/yuanwei/__init__.py"] = _sha(neutral_text())
+                atomic_write(mp, manifest_bytes(man))
             steps.append({"step": "neutral_shell", "status": "would_replace" if dry_run else "replaced"})
             changed = True
     else:
@@ -535,7 +747,7 @@ def apply_uninstall(hermes_home, host_reloaded=False, dry_run=False, hermes_cmd=
         if left:
             pending.append("delete_files_after_host_reload")
         if not dry_run:
-            mp.write_text(json.dumps(man, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+            atomic_write(mp, manifest_bytes(man))
         return {"changed": changed, "steps": steps, "pending": pending}
     kept = False
     for rel in left:
@@ -550,7 +762,8 @@ def apply_uninstall(hermes_home, host_reloaded=False, dry_run=False, hermes_cmd=
         steps.append({"step": "delete:" + rel, "status": "would_delete" if dry_run else "deleted"})
         changed = True
     for name in ("status.json", "owner-skips.json", "owner-skips.lock", "skip-reasons.json", "skip-reasons.lock", "clarify-counts.json", "clarify-counts.lock",
-                 "internal-errors.json", "internal-errors.lock"):     # 0.1.0a8：提问卡回答的计数、内部错误的累计，和跳过原因一样处理
+                 "internal-errors.json", "internal-errors.lock",     # 0.1.0a8：提问卡回答的计数、内部错误的累计，和跳过原因一样处理
+                 *sorted(p.name for p in (h / "yuanwei").glob("note-trial*"))):        # 只算不交的记录（含换下来的上一份）
         st_file = h / "yuanwei" / name                                               # 原委运行计数；只在宿主重载后删，不动库和工作区名字
         if st_file.exists() and not kept:
             if not dry_run:
@@ -567,7 +780,7 @@ def apply_uninstall(hermes_home, host_reloaded=False, dry_run=False, hermes_cmd=
             except OSError:
                 pass
     elif not dry_run:
-        mp.write_text(json.dumps(man, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        atomic_write(mp, manifest_bytes(man))
     return {"changed": changed, "steps": steps, "pending": pending}
 
 
@@ -697,6 +910,12 @@ def install_status(hermes_home, sys_=None, hermes_python=None):
     if man is None:
         out["note"] = "没有找到原委的安装记录（install.json）：没装，或者不是用 yuanwei setup hermes 装的"
     files = {}
+    if isinstance(man, dict) and "pending" in man:                              # 只读：按收尾规则判断，不写
+        notes.append("上次改设置中途停下了：下一个改设置的命令（比如重新运行 yuanwei setup）会先收尾。")
+        try:
+            man = resolve_pending(h, man, keep_modified=True)
+        except SetupRefused as e:
+            notes.append(str(e))
     for rel, sha in ((man or {}).get("files") or {}).items():
         p = h / rel
         files[rel] = "missing" if not p.exists() else ("ok" if _sha(p.read_bytes()) == sha else "modified")

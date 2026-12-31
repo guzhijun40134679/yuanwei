@@ -65,8 +65,38 @@ def _default_step_namer(k, session_id):
     return "step-%04d" % k
 
 
+def _shared(name):
+    """读取视图的 Reader 上的一项，就是原来那个 Reader 的同一项。"""
+    return property(lambda self: getattr(self._base, name), lambda self, value: setattr(self._base, name, value))
+
+
+class _ViewReader(Reader):
+    """读取视图自己的 Reader：配置和快照缓存是自己的；库连接、向量服务、找法开关、参照日、时钟共用原来那一份。"""
+    embed_client, _finding, today = _shared("embed_client"), _shared("_finding"), _shared("today")
+
+    def __init__(self, base, cfg):
+        self._base = base
+        super().__init__(base.store, base.ns, cfg, base.index_version, base.vector_fp, base.embed_client, base.mp, base.clock, base._finding, base.today)
+
+
+class ReadView:
+    """一个接头读一个工作区用的视图：配置按这个接头的模式填好（Config.for_mode，明写的值不动），Reader 是自己的。
+    其余（库连接、向量服务、时钟、写入用的配置、待补写、删除状态……）都还是那一个 Memory 的：这里没有的属性一律读它。Memory 本身的配置不改，所以几个接头共用一个 Memory 也互不影响。"""
+
+    def __init__(self, memory, mode):
+        self.memory = memory
+        self.cfg = memory.cfg.for_mode(mode)
+        self._reader = _ViewReader(memory._reader, self.cfg)
+
+    def __getattr__(self, name):
+        return getattr(self.__dict__["memory"], name)
+
+    def status(self):
+        return self.memory.status(read_cfg=self.cfg)
+
+
 class Memory:
-    def __init__(self, db_path, workspace, config=None, provider=None, embed_client=None, vector_identity=None, clock=None, step_namer=None, config_dir=None, spawn="off", config_path=None, src_path=None):
+    def __init__(self, db_path, workspace, config=None, provider=None, embed_client=None, vector_identity=None, clock=None, step_namer=None, config_dir=None, spawn="off", config_path=None, src_path=None, today=None):
         if not isinstance(workspace, str) or not workspace:
             raise ConfigError("工作区名必须是非空文字")
         self.cfg = (config if isinstance(config, Config) else Config.from_dict(config) if isinstance(config, dict) else Config.load(config) if config else Config()).validate()
@@ -95,7 +125,7 @@ class Memory:
         if ident is not None:
             self.vector_fp = VX.identity_fp(ident)
             self.store.put_identity(self.vector_fp, ident)
-        self._reader = Reader(self.store, self.ns, self.cfg, self.index_version, self.vector_fp, embed_client, clock=self.clock)
+        self._reader = Reader(self.store, self.ns, self.cfg, self.index_version, self.vector_fp, embed_client, clock=self.clock, today=today)
         self.last_flush_errors = []
         self.send_checks = []                               # 每次发送前的预算核对记录（见 _make_precheck）
         self._deletion_blocked = None                       # 有没做完的删除、恢复不了：这个工作区读被拒、写排队（见 _resume_deletions）
@@ -639,11 +669,12 @@ class Memory:
             return 0
         return BACKOFF_SECONDS[failures - 1] if failures <= len(BACKOFF_SECONDS) else BACKOFF_LATER_SECONDS
 
-    def _fail_step(self, step, error):
-        """这一步记失败，不放弃：失败次数加一、记时间和最后的错误；连续失败到上限 → 持久暂停「整理连续失败」。"""
+    def _fail_step(self, step, error, gs):
+        """这一步记失败，不放弃：失败次数加一、记时间和最后的错误；连续失败到上限 → 持久暂停「整理连续失败」。
+        gs＝这一步开始时拿的受保护存储：途中删过东西就不写（错误文字里可能带着原话）。"""
         n = step["failures"] + 1
-        self.store.update_step(self.ns, step["step_id"], status="failed", failures=n, last_error=error, last_failed_at=self.clock())
-        self.store.archive_failed_attempts(self.ns, step["step_id"])          # 这类失败的发送不占重试的发送次数
+        gs.update_step(self.ns, step["step_id"], status="failed", failures=n, last_error=error, last_failed_at=self.clock())
+        gs.archive_failed_attempts(self.ns, step["step_id"])          # 这类失败的发送不占重试的发送次数
         if n >= MAX_STEP_FAILURES:
             self._pause("step_failures")
 
@@ -913,7 +944,7 @@ class Memory:
         if not step["msg_ids"]:
             r = ops.apply_skip(gs, ns, sid, step["session_id"], step["k"], step["long_msg_ids"], "这一步的消息都是超长条，只存全文和检索，不送去整理", self.clock)
             if r["status"] == "commit_failed":
-                self._fail_step(step, r.get("error"))
+                self._fail_step(step, r.get("error"), gs)
                 return "skip 提交失败：%s" % r.get("error")
             gs.end_step(ns, sid, "skipped", now, "all_long")
             return "skipped"
@@ -931,7 +962,7 @@ class Memory:
             res = STEP.run_step(gs, ns, sid, step["session_id"], step["k"], messages, judge, self.clock, config=light,
                                 allow_summary_edit=allow_edit, prompt_text=text, strict_grouping=strict, precheck=self._make_precheck(sid))
         except (WS.StepConflict, WS.StepOrderError, WS.StaleBase) as e:
-            self._fail_step(step, repr(e))
+            self._fail_step(step, repr(e), gs)
             return "%s：%s" % (type(e).__name__, e)
         status = res["status"]
         if status in ("committed", "replayed"):
@@ -948,10 +979,10 @@ class Memory:
         if status in ("q1_failed", "q2_failed"):
             only_network = not res.get("reasons")
             if only_network:                                  # 发送次数用在网络类失败上：这是基础设施问题，不记放弃
-                self._fail_step(step, res.get("error"))
+                self._fail_step(step, res.get("error"), gs)
                 return "网络类失败用完了这一步的发送次数：%s" % (res.get("error"),)
             return self._abandon(step, res, gs)
-        self._fail_step(step, res.get("error"))
+        self._fail_step(step, res.get("error"), gs)
         return "%s：%s" % (status, res.get("error"))
 
     def _step_config(self, step):
@@ -988,7 +1019,7 @@ class Memory:
               "msg_fp_digest": binding["msg_fp_digest"]}
         r = STEP.apply_operation(gs, ns, op, self.clock)
         if r["status"] not in ("committed", "replayed"):
-            self._fail_step(step, "放弃没能提交：%r" % (r,))
+            self._fail_step(step, "放弃没能提交：%r" % (r,), gs)
             return "放弃没能提交"
         gs.end_step(ns, sid, "abandoned", self.clock(), "abandoned")
         ws = self.store.workspace(ns)
@@ -1330,7 +1361,7 @@ class Memory:
             oldest = unfinished
         return {"pending_steps": len(pend), "unsealed_messages": len(unsealed), "oldest_unfinished_received_at": oldest}
 
-    def status(self):
+    def status(self, read_cfg=None):
         """不拉起整理、不改任何东西。cut 说的是这一刻的截点（原话上界、整理上界）；backlog、failed_steps、paused、lock_held 这些队列、失败次数、运行中、暂停是读取这一刻的当前运营状态，不是某个旧截点的状态。"""
         steps = self.store.list_steps(self.ns)
         by = {}
@@ -1346,7 +1377,7 @@ class Memory:
                                                  else "已入库原话可立即按关键词和编号读（向量算好后也按向量）；recall／便条只排当前这一轮；整理已关"),
                               "vectors": self.store.vector_count(self.vector_fp) if self.vector_fp else 0, "first_budget": self.cfg.first_budget,
                               "recall_budget": self.cfg.recall_budget, "total_budget": self.cfg.total_budget, "pool_cap": self.cfg.pool_cap, "neighbors": self.cfg.neighbors,
-                              "relevance": self._relevance_status(), "query_timeout": VX.query_timeout_status(self.cfg.embedding)},
+                              "relevance": self._relevance_status(read_cfg or self.cfg), "query_timeout": VX.query_timeout_status(self.cfg.embedding)},
                 "write": {"prompt": self.cfg.write_prompt, "config_version": self.cfg.config_version(), "store_kind": ws["store_kind"], "store_version": ws["store_version"]},
                 "cost": cost, "cost_today": self.cost_today(), "read_permission": self.read_permission(), "lock_held": self.lock_held(),
                 "redaction": self._redaction_status(ws), "deletion": self._deletion_status(),
@@ -1362,9 +1393,9 @@ class Memory:
         return {"on": False, "text": "整理：关", "sealed_steps_waiting": waiting,
                 "waiting_text": "关着时封好的 %d 步，打开后按封步顺序补" % waiting}
 
-    def _relevance_status(self):
+    def _relevance_status(self, cfg):
         from . import relevance_diagnostics as RDG
-        return RDG.from_config(self.cfg, identity=self.store.identity(self.vector_fp) if self.vector_fp else None, vector_fp=self.vector_fp)
+        return RDG.from_config(cfg, identity=self.store.identity(self.vector_fp) if self.vector_fp else None, vector_fp=self.vector_fp)
 
     def _organizer_status(self):
         """整理供应商：模型、标签、密钥来源（只写来源，不写值）、费用口径（有没有价格表、预算上限管不管用）。"""

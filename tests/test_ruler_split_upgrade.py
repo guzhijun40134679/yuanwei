@@ -231,7 +231,7 @@ def test_old_cursor_is_rejected_after_ruler_upgrade_and_current_cursor_is_stable
     # 没有版本的旧游标（升级前存的）也拒
     old = json.loads(json.dumps(m2.store.get_cursor(cur.split(":")[0])["data"]))
     old.pop("ruler")
-    m2.store.put_cursor("d" * 16, "w", "get_messages", None, old)
+    m2.store.put_cursor("d" * 16, "w", "get_messages", None, old, m2.store.del_ver("w"))
     with pytest.raises(BadCursor):
         m2._reader.get_messages(cursor="d" * 16 + ":1:0")
     # 重新查（新尺子）的游标是好的，且同页重取内容相同

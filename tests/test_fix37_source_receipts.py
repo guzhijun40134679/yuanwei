@@ -60,7 +60,7 @@ def test_foreign_note_is_not_delivered_after_source_changes(tmp_path, monkeypatc
 
         def after_fetch(*args, **kwargs):
             result = original(*args, **kwargs)
-            if kwargs.get("mem") is source.mem:
+            if kwargs.get("mem") is not None and kwargs["mem"].ns == source.mem.ns:          # 每个接头拿自己的读取视图，按工作区认
                 mutate()
             return result
         monkeypatch.setattr(owner.runner, "_with_deadline", after_fetch)

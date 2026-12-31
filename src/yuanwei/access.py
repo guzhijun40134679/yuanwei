@@ -62,6 +62,8 @@ class Ticket:
         self.assembled_fp = None
         self.timed_out = False
         self.del_ver = None                   # 读取开始时这个工作区的删除版本：返回前再核
+        self.others = {}                      # 材料还来自别的工作区时：{工作区: 取它时的删除版本}，一起核
+        self.held = None                      # 只取材、不登记交付（tools.Held）
 
 
 def _sha16(text):
@@ -104,14 +106,34 @@ class Access:
         return self._row(r)
 
     # ------------------------------------------------------------------ 读取日志
-    def _log(self, host, session_id, branch, turn_id, gen, kind, detail, call_id=None, entry=None, store=None):
+    def _log(self, host, session_id, branch, turn_id, gen, kind, detail, call_id=None, entry=None, store=None, guard=None):
+        """guard＝{工作区: 删除版本}：和写入在同一个事务里核，有一个变了就不写，返回 False。"""
         st = store or self.store
         with st.tx() as c:
+            if guard and any(st.del_ver(ns) != dv for ns, dv in guard.items()):
+                return False
             c.execute("INSERT INTO read_log (ns, host, session_id, branch, turn_id, gen, call_id, entry, kind, detail, ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                       (self.ns, host, session_id, branch, turn_id, gen, call_id, entry, kind, json.dumps(detail, ensure_ascii=False, sort_keys=True), self._now()))
+        return True
 
-    def _log_ticket(self, t, kind, detail, store=None):
-        self._log(t.ident.host, t.ident.session_id, t.ident.branch, t.ident.turn_id or self._turn_of_gen(t), t.gen, kind, detail, t.call_id, t.entry, store)
+    def _log_ticket(self, t, kind, detail, store=None, guard=None):
+        return self._log(t.ident.host, t.ident.session_id, t.ident.branch, t.ident.turn_id or self._turn_of_gen(t), t.gen, kind, detail, t.call_id, t.entry, store, guard)
+
+    # ---------------------------------------------------------------- 删除版本：读到的材料之后被删过没有
+    def versions(self, tk):
+        """这张票据的材料取自哪些工作区、各自当时的删除版本。"""
+        out = dict(tk.others)
+        if tk.del_ver is not None:
+            out[self.ns] = tk.del_ver
+        return out
+
+    def changed(self, versions):
+        """这些工作区里有没有哪一个在那之后删过东西。一条查询里看完，不留「看了这个、那个又变了」的空当。"""
+        if not versions:
+            return False
+        rows = self.store.conn.execute("SELECT ns, del_ver FROM workspaces WHERE ns IN (%s)" % ",".join("?" * len(versions)), list(versions)).fetchall()
+        now = {r[0]: r[1] for r in rows}
+        return any(now.get(ns, 0) != dv for ns, dv in versions.items())
 
     def _turn_of_gen(self, t):
         r = self.store.conn.execute("SELECT turn_id FROM turns WHERE ns=? AND host=? AND session_id=? AND branch=? AND gen=?", (self.ns, t.ident.host, t.ident.session_id, t.ident.branch, t.gen)).fetchone()
@@ -513,16 +535,16 @@ class Access:
     def assembled(self, tk, spans, text):
         """已经组装好的材料或页：只记消息跨度和内容指纹，不再复制原话。"""
         tk.assembled_fp = _sha16(text)
-        self._log_ticket(tk, "assembled", {"spans": spans, "fingerprint": tk.assembled_fp, "chars": len(text)})
+        if not self._log_ticket(tk, "assembled", {"spans": spans, "fingerprint": tk.assembled_fp, "chars": len(text)}, guard=self.versions(tk)):
+            tk.assembled_fp = None                                                     # 取材以后删过东西：跨度和指纹指的可能正是刚删掉的话，不登记
 
     def finish_read(self, tk, text, path_name, host=None, profile=None):
         """返回前再核一次：本次绑定变了（轮次换了）、禁读成立了，就丢掉结果、不交付。最终文字还要过这家宿主这条路径的限制，超了不交。
         交付状态：固定版本验证过的规则（path.verified）且没超限，记 confirmed_by_rule；其余记 unknown——不能只凭函数返回了就认定宿主收到了完整材料。"""
         prof = profile or H.profile(host or tk.ident.host)
         path = prof.paths[path_name]
-        if tk.del_ver is not None and self.store.del_ver(self.ns) != tk.del_ver:        # 组装的时候删除发生了：不交旧结果
-            self._log_ticket(tk, "blocked_at_return", {"reason": "history_deleted", "cause": "deletion", "assembled": tk.assembled_fp})
-            return {"status": "error", "reason": "history_deleted", "text": "历史已删除，请重新查询。"}
+        if self.changed(self.versions(tk)):                                             # 组装的时候删除发生了：不交旧结果
+            return self._deleted(tk)
         reason, cur = self._evaluate(tk.ident)
         cause = reason
         if reason is None and cur["gen"] != tk.gen:
@@ -530,7 +552,9 @@ class Access:
         elif reason in KNOWN_CONTROL:
             cause, reason = reason, "control_changed"
         if reason is not None:
-            self._log_ticket(tk, "blocked_at_return", {"reason": reason, "cause": cause, "assembled": tk.assembled_fp})
+            detail = {"reason": reason, "cause": cause, "assembled": tk.assembled_fp}
+            if not self._log_ticket(tk, "blocked_at_return", detail, guard=self.versions(tk)):
+                self._log_ticket(tk, "blocked_at_return", dict(detail, assembled=None))
             ref = self._refusal(reason, self.current_turn(tk.ident.host, tk.ident.session_id, tk.ident.branch or "") if reason != "turn_changed" else None)
             if reason == "turn_changed":
                 ref["receipt"], ref["text"] = W4, W4 + "。" + TAIL_UNKNOWN
@@ -540,8 +564,15 @@ class Access:
             self._log_ticket(tk, "oversize_blocked", {"limits": detail, "chars": len(text)})
             return {"status": "error", "reason": "return_too_large", "limits": detail, "text": "返回内容超过宿主这条路径的单次上限，没有交付（本插件的错误，不是空结果）。"}
         delivery = "confirmed_by_rule" if path.verified else "unknown"
-        self._log_ticket(tk, "returned", {"delivery": delivery, "fingerprint": _sha16(text), "chars": len(text), "limits": detail, "path": path_name, "host": prof.name})
+        # 最后一步：删除版本和「交出」的登记在同一个写事务里核，它后面不再做别的查询
+        if not self._log_ticket(tk, "returned", {"delivery": delivery, "fingerprint": _sha16(text), "chars": len(text), "limits": detail, "path": path_name, "host": prof.name},
+                                guard=self.versions(tk)):
+            return self._deleted(tk)
         return {"status": "ok", "delivery": delivery, "text": text, "limits": detail}
+
+    def _deleted(self, tk):
+        self._log_ticket(tk, "blocked_at_return", {"reason": "history_deleted", "cause": "deletion", "assembled": None})
+        return {"status": "error", "reason": "history_deleted", "text": "历史已删除，请重新查询。"}
 
     def block_after_read(self, ident, reason):
         """读取已经走完、但返回前窗口变了（关了，或关了又开）：这一轮最后一次读取记成「交付失败」（回执按「已查询、材料未交出」说），并登记原因。没有读取记录就只登记原因。"""

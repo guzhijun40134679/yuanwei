@@ -1,16 +1,13 @@
 """本人账号的小设置与未登记消息计数；不读取 Hermes 会话、密钥或记忆库。"""
-import contextlib
 import json
 import os
 import re
-import stat
-import tempfile
-import time
 import unicodedata
 from pathlib import Path
 
 from . import hermes_profile as HP
 from . import hermes_setup as HS
+from . import organize as OG
 
 _PLATFORM = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 
@@ -69,17 +66,7 @@ def _bytes(value):
 
 
 def _atomic(path, data, mode=0o600):
-    fd, tmp = tempfile.mkstemp(prefix=".%s-" % path.name, dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
+    HS.atomic_write(path, data, mode)
 
 
 def settings(home, action="list", platform=None, ids=None, apply=False):
@@ -100,6 +87,17 @@ def settings(home, action="list", platform=None, ids=None, apply=False):
         raise HS.SetupRefused("bad_owner", "登记时至少填一个本人编号；清空请用 delete。")
     if action == "list" and values:
         raise HS.SetupRefused("bad_owner", "查看时不用填写账号编号。")
+    if apply and action != "list":
+        _installed(home)                                                 # 先核一遍：没装原委的目录什么都不建
+        with HS.settings_lock(home):
+            _installed(home)
+            HS.recover(home)
+            return _settings(home, action, plat, values, apply)
+    return _settings(home, action, plat, values, apply)
+
+
+def _installed(home):
+    """读这个机器人的 config.json 并核归属。返回 (config.json 路径, install.json 路径, 原始字节, 内容)。"""
     directory = Path(home) / "yuanwei"
     cp, mp = directory / "config.json", directory / "install.json"
     if directory.is_symlink() or cp.is_symlink() or mp.is_symlink():
@@ -114,6 +112,11 @@ def settings(home, action="list", platform=None, ids=None, apply=False):
     check = HP.home_check(config, str(home))
     if not check["ok"]:
         raise HS.SetupRefused(check["state"], "这份原委设置不属于当前 Hermes 或归属无法确认；没有读取本人名单或修改。")
+    return cp, mp, original, config
+
+
+def _settings(home, action, plat, values, apply):
+    cp, mp, original, config = _installed(home)
     owners = _owner_map(config.get("owners") or {})
     if action == "list":
         return {"action": action, "owners": owners if plat is None else {plat: owners.get(plat, [])}, "applied": False, "changed": False}
@@ -136,6 +139,7 @@ def settings(home, action="list", platform=None, ids=None, apply=False):
         raise HS.SetupRefused("owner_install_unreadable", "没有可读的原委安装记录；没有改设置。")
     if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
         raise HS.SetupRefused("owner_install_unreadable", "原委安装记录格式不对；没有改设置。")
+    manifest = HS.resolve_pending(home, manifest)
     if manifest["files"].get("yuanwei/config.json") != HS._sha(original):
         raise HS.SetupRefused("config_modified", "原委 config.json 被改过或没有安装指纹：不覆盖，请先核对设置。")
     out = {"action": action, "platform": plat, "owners": {plat: proposed.get(plat, [])}, "applied": bool(apply),
@@ -143,32 +147,7 @@ def settings(home, action="list", platform=None, ids=None, apply=False):
     if not apply or not changed:
         return out
     config["owners"] = proposed
-    new_config = _bytes(config)
-    manifest["files"]["yuanwei/config.json"] = HS._sha(new_config)
-    new_manifest = _bytes(manifest)
-    mode_c, mode_m = stat.S_IMODE(cp.stat().st_mode), stat.S_IMODE(mp.stat().st_mode)
-    ts = time.strftime("%Y%m%dT%H%M%S")
-    backups = [HS._unique_backup(p, ts) for p in (cp, mp)]
-    try:
-        # 防止列计划/读取后用户改过设置；不覆盖读到的版本之外的内容。
-        if cp.read_bytes() != original or mp.read_bytes() != old_manifest:
-            raise HS.SetupRefused("owner_settings_changed", "设置在这次操作中发生变化，请重试。")
-        for src, backup in zip((cp, mp), backups):
-            HS.copy_with_same_mode(src, backup)
-        _atomic(cp, new_config, mode_c)
-        try:
-            _atomic(mp, new_manifest, mode_m)
-        except OSError:
-            try:
-                _atomic(cp, original, mode_c)
-            except OSError as rollback_error:
-                raise HS.SetupRefused("owner_settings_rollback_failed",
-                                      "安装指纹写入失败，而且设置回滚没有完成。请先从备份恢复 config.json 和 install.json，再重试；备份分别是 %s、%s。"
-                                      % tuple(str(p) for p in backups)) from rollback_error
-            raise
-    except OSError as exc:
-        raise HS.SetupRefused("owner_settings_write_failed", "本人账号设置写入失败；原文件备份保留在 yuanwei 目录（%s）。" % type(exc).__name__) from exc
-    out["backups"] = [str(p) for p in backups]
+    out["backups"] = OG.replace_installed(cp, mp, "yuanwei/config.json", original, old_manifest, manifest, _bytes(config), "owner", "本人账号设置", write=_atomic)
     return out
 
 

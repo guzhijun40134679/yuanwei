@@ -6,6 +6,7 @@ import uuid
 from . import hosts as H, ranked_pages as RP, vectors as VX, cuts as CU, relevance as RL
 from .access import Access
 from .errors import BadCursor, HistoryDeleted
+from .paging import reminder_tail
 from .tools import ToolSurface, ToolResult
 
 
@@ -19,13 +20,15 @@ class SourceAccess(Access):
         self.owner = owner
         self.mirror_owner = mirror_owner
 
-    def _log_ticket(self, ticket, kind, detail, store=None):
-        super()._log_ticket(ticket, kind, detail, store=store)
+    def _log_ticket(self, ticket, kind, detail, store=None, guard=None):
+        if not super()._log_ticket(ticket, kind, detail, store=store, guard=guard):
+            return False
         # 旧的跨区按编号/挂接路径：来源保留实际跨度；owner 只保留活动计数，
         # 使“本轮已查询/已交付”的关闭回执正确，且不把外区编号/正文指纹复制过去。
         if self.mirror_owner and kind in {"start", "search_entered", "vector_called", "returned", "blocked_at_return", "injection_failed", "delivery_failed", "error"}:
             safe = {k: detail[k] for k in ("delivery", "calls", "reason", "type") if k in detail}
             self.owner._log_ticket(ticket, kind, dict(safe, cross_workspace=True))
+        return True
 
     def start_read(self, ident, entry, summary=None):
         ticket = super().start_read(ident, entry, summary)
@@ -73,6 +76,7 @@ def _render(adapter, sources, data, items, page, cursor):
     text = head + "\n" + "\n".join(sections) + "\n\n——yuanwei｜本页 %d 条消息｜%s\n%s" % (sum(len(s) for s in delivery.values()), more, RP.BOUNDARY)
     if page == 0 and data.get("first_suffix"):
         text += "\n" + data["first_suffix"]
+    text += reminder_tail(adapter.mem.cfg)                      # 合起来的一页只加一次；各来源登记的本地材料里没有
     return text, local, delivery
 
 
@@ -92,6 +96,14 @@ def _check_sources(sources, data, number):
     return None
 
 
+def _deleted_at_end(sources):
+    """交出以前最后一步：所有来源的删除版本一次看完。之后不再做别的查询。"""
+    versions = {s["surface"].acc.ns: s["ticket"].del_ver for s in sources}
+    if sources[0]["surface"].acc.changed(versions):
+        return ToolResult("error", "历史已删除，请重新查询。", "history_deleted")
+    return None
+
+
 def _failed(tickets, reason):
     for access, ticket in tickets:
         access.event(ticket, "injection_failed", {"reason": reason})
@@ -102,6 +114,7 @@ def execute(adapter, args, keys):
     delivery_tickets = DELIVERY_TICKETS.get()
     owner = adapter._surfaces[adapter.ws["key"]]
     identity = owner.bind()
+    owner_del_ver = owner.mem.store.del_ver(owner.mem.ns)          # 聚合游标记在当前工作区，按它自己的删除版本核
     sources = []
     with ExitStack() as stack, VX.query_scope():
         originals = []
@@ -150,7 +163,7 @@ def execute(adapter, args, keys):
                     local = RP.selection_data(reader, selection, path=path, query=query, queries=queries)
                     oversize.append(RP.oversize_empty(reader, selection))
                     local_id = uuid.uuid4().hex[:16]
-                    reader.store.put_cursor(local_id, reader.ns, "recall_source", reader.clock() if reader.clock else None, local)
+                    reader.store.put_cursor(local_id, reader.ns, "recall_source", reader.clock() if reader.clock else None, local, selection["snapshot"].del_ver)
                     source.update(reader=reader, data=local, cursor_id=local_id)
                     refs.append({"key": source["key"], "cursor_id": local_id, "label": adapter._label(source["key"])})
                 data = RP.bind(owner.mem._reader, {"sources": refs, "read_scope": list(keys), "read_labels": [ref["label"] for ref in refs], "first_suffix": suffix, "delivered": {}}, path=path)
@@ -171,6 +184,7 @@ def execute(adapter, args, keys):
                         return denied
                     if suffix:
                         text += "\n" + suffix
+                    text += reminder_tail(owner.mem.cfg)
                     if not RP.within(data, text) or not H.fits(path, text)[0]:
                         from .paging import ReturnTooLarge
                         raise ReturnTooLarge("空结果说明也超过显示上限")
@@ -179,7 +193,7 @@ def execute(adapter, args, keys):
                     if result.status != "ok":
                         return result
                     tickets = [(first["surface"].acc, first["ticket"])]
-                    denied = _check_sources(sources, data, 0)
+                    denied = _check_sources(sources, data, 0) or _deleted_at_end(sources)
                     if denied:
                         _failed(tickets, denied.reason)
                         return denied
@@ -188,7 +202,7 @@ def execute(adapter, args, keys):
                     return result
                 data["pages"] = RP.make_plan(groups, lambda items, page, more: _render(adapter, sources, data, items, page, "M%s:%d:0" % (cid, page + 1) if more else None)[0],
                                               lambda text: RP.within(data, text) and H.fits(path, text)[0])
-                owner.mem.store.put_cursor(cid, owner.mem.ns, "recall_multi", owner.mem.clock(), data)
+                owner.mem.store.put_cursor(cid, owner.mem.ns, "recall_multi", owner.mem.clock(), data, owner_del_ver)
             denied = _check_sources(sources, data, number)
             if denied:
                 return denied
@@ -222,6 +236,10 @@ def execute(adapter, args, keys):
             # 聚合处只记录页号与本地游标引用；实际跨度/正文指纹已在各来源ns登记。
             data["delivered"][str(number)] = True
             owner.mem.store.update_cursor(cid, data)
+            denied = _deleted_at_end(sources)
+            if denied:
+                _failed(tickets, denied.reason)
+                return denied
             return ToolResult("ok", text, meta={"cursor": next_token, "selected_total": sum(len(s["data"]["chunks"]) for s in sources)})
         except Exception as error:
             _failed(locals().get("tickets", []), getattr(error, "code", type(error).__name__))
